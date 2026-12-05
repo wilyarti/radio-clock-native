@@ -8,3 +8,6 @@ cmake-build-*/
 # the data set built by tools/build_map_db.py (large; build your own)
 /data/
 __pycache__/
+
+# CLion / JetBrains
+.idea/

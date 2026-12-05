@@ -27,6 +27,19 @@ make
 into `third_party/` and builds it statically; that needs the X11 / GL headers above (Fedora: `libX11-devel
 libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel mesa-libGL-devel`).
 
+### CMake / CLion
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+cmake --install build --prefix ~/.local    # same layout as `make install`; prefix defaults to /usr/local
+```
+
+CLion can open this folder and will use `CMakeLists.txt`. After an out-of-source build the binary is copied to
+`./radioclock` in the project root, so `./data` is found the same way as with `make`. You can also set the
+Run/Debug working directory to the project root. `-DRAYLIB_LOCAL=ON` forces the vendored raylib 5.5 (`make
+RAYLIB=local`). `DATA=` at configure time writes `data_dir` into the config on install, like `make install DATA=`.
+
 ## Get the data
 
 The world map, search and station lists come from a data set built from a clone of
