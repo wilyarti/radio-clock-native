@@ -30,12 +30,13 @@ enum HomeMode { HM_CLOCK = 0, HM_WORLD = 1, HM_VIS = 2 };
 enum HomeOverlay { OV_NONE = 0, OV_LIKES, OV_TREND, OV_SUGGEST, OV_HISTORY, OV_FORYOU, OV_SIMILAR };
 enum { RM_LIST_TREND_24H = 0, RM_LIST_TREND_7D, RM_LIST_HISTORY, RM_LIST_FORYOU, RM_LIST_SIMILAR, RM_LIST_SUGGEST };
 enum { PLAYSRC_PRESETS = 0, PLAYSRC_RMAP = 1 };
-enum { VIS_SPECTRUM = 0, VIS_SCOPE = 1, VIS_STYLE_COUNT = 2 };
+enum { VIS_SPECTRUM = 0, VIS_RING = 1, VIS_STYLE_COUNT = 2 };   // config visStyle=1 (the old SCOPE) is RING
 
 typedef struct {
     // ---- configuration (command line + config file) ----
     char dataDir[512];          // contains radiomap/ and radiodb/
     char configDir[512];        // ~/.config/radioclock
+    int winScale;               // --scale N: fixed window of 800N x 480N device pixels (0 = from the display DPI)
     bool noAudio;               // --no-audio: decode with mpv but do not open a sound device (tests / headless)
     bool dirty;                 // config needs saving
     uint32_t dirtyMs;
@@ -155,6 +156,12 @@ typedef struct {
         float level[kVisBands], smooth[kVisBands], peak[kVisBands], peakSmooth[kVisBands], peakVel[kVisBands];
         uint32_t peakHoldUntil[kVisBands];
         float specPeak, specFloor;
+        float ref;              // RING auto-gain reference (dB), firmware updateLevels
+        float ringBass;         // smoothed bass (pulses the ring radius)
+        int ringPal, ringPalTo; // RING palette crossfade (firmware ringPal*)
+        float ringPalFade;
+        uint32_t ringPalAt;
+        bool ringPalLock;
         uint32_t lastMs;
         float fps;
     } vis;
@@ -284,6 +291,8 @@ enum { B_RMAP_ZOOMIN = 800, B_RMAP_ZOOMOUT, B_RMAP_FIT, B_RMAP_MIX, B_RMAP_HEART
 // ---- vis.c ----
 void visRender(int top);
 void visUpdate(void);
+const char *visRingPalText(char *out, size_t n);
+void visRingPalCommand(const char *arg);
 
 // ---- audio.c ----
 bool audioInit(bool noDevice);

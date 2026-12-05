@@ -56,6 +56,8 @@ void configDefaults(void) {
     m->rm.selStar = m->rm.selGeo = -1;
     m->vis.style = VIS_SPECTRUM;
     m->vis.specPeak = -40.f;
+    m->vis.ref = -30.f;
+    m->vis.ringPalTo = 1;
     m->vis.specFloor = -100.f;
     const char *home = getenv("XDG_CONFIG_HOME");
     if (home && home[0]) snprintf(m->configDir, sizeof m->configDir, "%s/radioclock", home);
@@ -95,6 +97,7 @@ void configLoad(void) {
         else if (!strcmp(k, "visTimeout")) m->ui.visTimeoutSec = atoi(v);
         else if (!strcmp(k, "visStyle")) m->vis.style = atoi(v);
         else if (!strcmp(k, "data_dir")) { if (!m->dataDir[0]) snprintf(m->dataDir, sizeof m->dataDir, "%s", v); }
+        else if (!strcmp(k, "scale")) { if (!m->winScale) m->winScale = atoi(v); }
         else if (!strcmp(k, "trendingWin")) m->rm.trendingWin = atoi(v) ? 1 : 0;
     }
     fclose(f);
@@ -122,6 +125,7 @@ void configSave(void) {
     fprintf(f, "mode=%d\npanelCollapsed=%d\nvisTimeout=%d\nvisStyle=%d\ntrendingWin=%d\n", m->ui.mode,
             m->ui.panelCollapsed ? 1 : 0, m->ui.visTimeoutSec, m->vis.style, m->rm.trendingWin);
     if (m->dataDir[0]) fprintf(f, "data_dir=%s\n", m->dataDir);
+    if (m->winScale) fprintf(f, "scale=%d\n", m->winScale);
     for (int i = 0; i < kMaxStations; i++) {
         fprintf(f, "station_%d=%s\n", i, m->stationUrl[i]);
         if (m->stationName[i][0]) fprintf(f, "stname_%d=%s\n", i, m->stationName[i]);

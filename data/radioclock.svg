@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Radio Clock app icon: the UI palette (navy card, teal -> green clock, orange accent / radio waves) -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a2238"/>
+      <stop offset="1" stop-color="#0b0e18"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3cdcff"/>
+      <stop offset="1" stop-color="#46e66e"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)"/>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="50.5" fill="none" stroke="#344060" stroke-width="3"/>
+  <!-- radio waves (orange accent), top right -->
+  <g fill="none" stroke="#ffb84d" stroke-linecap="round" stroke-width="13">
+    <path d="M172 48 A 36 36 0 0 1 208 84"/>
+    <path d="M172 22 A 62 62 0 0 1 234 84" opacity="0.7"/>
+  </g>
+  <circle cx="172" cy="84" r="10" fill="#ffb84d"/>
+  <!-- clock face -->
+  <circle cx="114" cy="148" r="74" fill="#161c2e" stroke="url(#face)" stroke-width="16"/>
+  <!-- seven-segment style hands: hexagonal bars -->
+  <polygon points="106,148 114,140 122,148 122,96 114,88 106,96" fill="#46e66e"/>
+  <polygon points="114,140 122,148 114,156 160,156 168,148 160,140" fill="#3cdcff"/>
+  <circle cx="114" cy="148" r="9" fill="#ffb84d"/>
+  <!-- hour ticks -->
+  <g fill="#e8ebf1">
+    <rect x="173" y="144" width="12" height="8" rx="2"/>
+    <rect x="43" y="144" width="12" height="8" rx="2"/>
+    <rect x="110" y="207" width="8" height="12" rx="2"/>
+  </g>
+</svg>

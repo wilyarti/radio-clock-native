@@ -18,6 +18,7 @@ typedef struct {
 } UiFont;
 static UiFont sFont[F_COUNT];
 static char sFontInfo[600];
+static float sGfxScale = 1.f;   // device px per logical px (integer in practice, see main.c layout)
 
 // Target cap heights (height of 'H') of the Adafruit GFX fonts the firmware uses, in pixels.
 static const struct { int bold; float cap; } kFontSpec[F_COUNT] = {
@@ -79,7 +80,7 @@ static void findFont(int bold, char *out, size_t n) {
 static int *codepointList(int *count) {
     static int cps[95 + 224 + 96 + 112 + 8];
     int n = 0;
-    for (int c = 32; c <= 126; c++) cps[n++] = c;
+    for (int c = 32; c <= 126; c++) cps[n++] = c;      // printable ASCII first (no controls, no DEL)
     for (int c = 160; c <= 383; c++) cps[n++] = c;     // Latin-1 + Latin Extended-A
     for (int c = 1024; c <= 1119; c++) cps[n++] = c;   // Cyrillic
     for (int c = 0x2000; c <= 0x206F; c++) cps[n++] = c;   // General Punctuation (dashes, quotes, bullet, ellipsis)
@@ -98,6 +99,7 @@ void gfxUnloadFonts(void) {
 
 void gfxLoadFonts(float scale) {
     gfxUnloadFonts();
+    sGfxScale = scale;
     char reg[400], bold[400];
     findFont(0, reg, sizeof reg);
     findFont(1, bold, sizeof bold);
@@ -131,12 +133,16 @@ void gfxLoadFonts(float scale) {
         const float logical = kFontSpec[i].cap * 100.f / capPer100;
         int px = (int) lroundf(logical * scale);
         if (px < 6) px = 6;
-        u->font = (i == F_B48) ? LoadFontEx(path, px, (int[]){'0','1','2','3','4','5','6','7','8','9',':',' '}, 12)
-                               : LoadFontEx(path, px, cps, ncp);
+        // (F_B48 only ever shows digits, but gets the ASCII range: raylib's atlas size estimate is too small for
+        //  a dozen huge glyphs and "Failed to package character" drops some of them)
+        u->font = LoadFontEx(path, px, cps, i == F_B48 ? 95 : ncp);
         if (u->font.glyphCount <= 0) { u->font = GetFontDefault(); u->loaded = false; }
         else {
             u->loaded = true;
-            SetTextureFilter(u->font.texture, TEXTURE_FILTER_BILINEAR);
+            // glyph texels map 1:1 to device pixels (size = px/scale, zoom = scale, origins snapped), so POINT
+            // sampling copies the rasterised glyph exactly (RADIOCLOCK_FONT_FILTER=bilinear for comparison)
+            const char *ff = getenv("RADIOCLOCK_FONT_FILTER");
+            SetTextureFilter(u->font.texture, ff && !strcmp(ff, "bilinear") ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
         }
         u->size = (float) px / scale;
         // baseline: 'H' sits on it; offsetY + glyph height is the baseline in font pixels
@@ -164,7 +170,10 @@ void txt(int f, const char *s, int x, int baseline, Color c, int align) {
     int w = textWidth(f, s);
     if (align == A_CENTER) x -= w / 2;
     else if (align == A_RIGHT) x -= w;
-    DrawTextEx(u->font, s, (Vector2){(float) x, (float) baseline - u->ascent}, u->size, 0, c);
+    // snap the glyph origin to a whole device pixel, so every glyph quad lands on the pixel grid
+    const float ox = roundf((float) x * sGfxScale) / sGfxScale;
+    const float oy = roundf(((float) baseline - u->ascent) * sGfxScale) / sGfxScale;
+    DrawTextEx(u->font, s, (Vector2){ox, oy}, u->size, 0, c);
 }
 
 // UTF-8 aware truncation with "..." so it fits maxW.

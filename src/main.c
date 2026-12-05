@@ -10,6 +10,7 @@
 // scale, fonts loaded at s) through a Camera2D with zoom s, then blitted letterboxed: crisp at any window size.
 #include "rc.h"
 #include "rlgl.h"
+#include "icon_png.h"
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -22,9 +23,13 @@
 
 Machine g_machine;
 
+// GLFW's init hint, if the GLFW inside / beside raylib exports it (weak: absent = not called)
+extern void glfwInitHint(int hint, int value) __attribute__((weak));
+
 static RenderTexture2D sRt;          // library handle (exempt)
-static float sScale = 1.f, sFit = 1.f;
-static int sOffX, sOffY;
+static int sScale = 0;               // integer canvas scale: device px per logical px
+static int sOffX, sOffY;             // letterbox offset of the canvas in the framebuffer (device px)
+static float sMouseK = 1.f;          // framebuffer px per raylib screen unit (1 unless the platform scales)
 static char sShotPath[512];          // pending screenshot request (scratch)
 static struct timespec sT0;
 static const int kPollMs = 15;
@@ -42,34 +47,37 @@ void requestScreenshot(const char *path) {
 
 Vector2 mainMouseLogical(void) {
     const Vector2 p = GetMousePosition();
-    return (Vector2){(p.x - (float) sOffX) / sFit, (p.y - (float) sOffY) / sFit};
+    return (Vector2){(p.x * sMouseK - (float) sOffX) / (float) sScale, (p.y * sMouseK - (float) sOffY) / (float) sScale};
 }
 
+// The canvas is drawn at an INTEGER scale k into a render texture of exactly 800k x 480k device pixels and copied
+// 1:1 (POINT filter, integer offset) into the framebuffer: no resampling anywhere, so text and lines stay sharp.
+// Windowed, the window is exactly 800N x 480N; full screen letterboxes at the largest integer k that fits.
 static void layout(void) {
-    const int ww = GetScreenWidth(), wh = GetScreenHeight();
-    sFit = fminf((float) ww / W, (float) wh / H);
-    if (sFit <= 0.f) sFit = 1.f;
-    sOffX = (int) ((ww - W * sFit) / 2.f);
-    sOffY = (int) ((wh - H * sFit) / 2.f);
-    // render-texture scale: the fit scale, rounded to 1/8 so tiny resizes don't reload fonts
-    float s = roundf(sFit * 8.f) / 8.f;
-    if (s < 0.5f) s = 0.5f;
-    if (s > 4.f) s = 4.f;
-    if (s != sScale || sRt.id == 0) {
+    const int rw = GetRenderWidth(), rh = GetRenderHeight();
+    int k = rw / W < rh / H ? rw / W : rh / H;
+    k = k < 1 ? 1 : (k > 8 ? 8 : k);
+    sOffX = (rw - W * k) / 2;
+    sOffY = (rh - H * k) / 2;
+    sMouseK = GetScreenWidth() > 0 ? (float) rw / (float) GetScreenWidth() : 1.f;
+    if (k != sScale || sRt.id == 0) {
         if (sRt.id) UnloadRenderTexture(sRt);
-        sScale = s;
-        sRt = LoadRenderTexture((int) (W * s), (int) (H * s));
-        SetTextureFilter(sRt.texture, TEXTURE_FILTER_BILINEAR);
-        gfxLoadFonts(s);
+        sScale = k;
+        sRt = LoadRenderTexture(W * k, H * k);
+        SetTextureFilter(sRt.texture, TEXTURE_FILTER_POINT);
+        gfxLoadFonts((float) k);
+        printf("[display] framebuffer %dx%d, canvas scale %d (%dx%d at %d,%d)\n", rw, rh, k, W * k, H * k, sOffX, sOffY);
     }
     requestRedraw();
 }
 
 static void usage(const char *argv0) {
-    printf("usage: %s [--data DIR] [--no-audio] [--no-resume] [--width W --height H] [--fullscreen]\n"
+    printf("usage: %s [--data DIR] [--scale 1-4] [--fullscreen] [--no-audio] [--no-resume]\n"
            "  --data DIR    data set: DIR/radiomap/*.bin and DIR/radiodb/{search,urls}.bin (remembered in config.ini)\n"
            "  --no-audio    decode with mpv but output to a null sink (no sound device)\n"
            "  --no-resume   do not resume the last stream on start\n"
+           "  --scale N     fixed window of 800N x 480N pixels, N = 1..4 (remembered; default: the display's DPI scale)\n"
+           "  --fullscreen  full screen, canvas centred at the largest whole-number scale that fits (F11 toggles)\n"
            "Config: $XDG_CONFIG_HOME/radioclock/config.ini (default ~/.config/radioclock). Type 'help' on stdin for commands.\n",
            argv0);
 }
@@ -101,15 +109,21 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     Machine *m = &g_machine;
     configDefaults();
-    int winW = W, winH = H;
+    int argScale = 0;
     bool full = false, resume = true;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) snprintf(m->dataDir, sizeof m->dataDir, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--no-audio")) m->noAudio = true;
         else if (!strcmp(argv[i], "--no-resume")) resume = false;
         else if (!strcmp(argv[i], "--fullscreen")) full = true;
-        else if (!strcmp(argv[i], "--width") && i + 1 < argc) winW = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--height") && i + 1 < argc) winH = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
+            argScale = atoi(argv[++i]);
+            if (argScale < 1 || argScale > 4) { fprintf(stderr, "--scale must be 1..4\n"); return 2; }
+            m->winScale = argScale;   // wins over config.ini, and is saved there
+        } else if ((!strcmp(argv[i], "--width") || !strcmp(argv[i], "--height")) && i + 1 < argc) {
+            i++;
+            fprintf(stderr, "note: %s is ignored: the window is a fixed 800x480 times --scale\n", argv[i - 1]);
+        }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); usage(argv[0]); return 2; }
     }
@@ -137,13 +151,39 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[data] warning: data path is long (%zu chars); keep it under 120 for star.bin / world.bin\n", strlen(m->dataDir));
 
     SetTraceLogLevel(LOG_WARNING);
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-    InitWindow(winW, winH, "Radio clock");
-    SetWindowMinSize(400, 240);
+    // Window identity for the desktop: GLFW uses the title passed at creation as the X11 WM_CLASS
+    // (res_class) and RESOURCE_NAME as res_name, so create it as "radioclock" (matches StartupWMClass in
+    // radioclock.desktop) and set the visible title afterwards. Wayland's app_id can't be set through raylib
+    // (it resets window hints), so prefer GLFW's X11 backend (XWayland on GNOME) when this GLFW has a choice.
+    setenv("RESOURCE_NAME", "radioclock", 1);
+    if (glfwInitHint) glfwInitHint(0x00050003 /* GLFW_PLATFORM */, 0x00060004 /* GLFW_PLATFORM_X11 */);
+    SetConfigFlags(0);   // fixed size: no FLAG_WINDOW_RESIZABLE
+    InitWindow(W, H, "radioclock");
+    SetWindowTitle("Radio Clock");
+    {
+        Image icon = LoadImageFromMemory(".png", kIconPng, (int) sizeof kIconPng);
+        if (icon.data) { SetWindowIcon(icon); UnloadImage(icon); }
+    }
+    {   // window size: 800N x 480N, N from --scale / config, else the display's DPI scale; never larger than the monitor
+        const int mon = GetCurrentMonitor();
+        const Vector2 dpi = GetWindowScaleDPI();
+        int n = m->winScale;
+        if (n < 1 || n > 4) n = (int) lroundf(dpi.x);
+        n = n < 1 ? 1 : (n > 4 ? 4 : n);
+        const int mw = GetMonitorWidth(mon), mh = GetMonitorHeight(mon);
+        while (n > 1 && mw > 0 && mh > 0 && (W * n > mw || H * n > mh - 48)) n--;
+        if (m->winScale && n != m->winScale) fprintf(stderr, "[display] --scale %d does not fit the %dx%d monitor: using %d\n", m->winScale, mw, mh, n);
+        if (n != 1) {
+            SetWindowSize(W * n, H * n);
+            if (mw > 0) SetWindowPosition((mw - W * n) / 2, (mh - H * n) / 2);
+        }
+        if (argScale) configMarkDirty();
+    }
     SetTargetFPS(0);
     SetExitKey(KEY_NULL);   // Esc is "back"; quit is Ctrl+Q / the window close button
     rlDisableBackfaceCulling();
     if (full) { m->ui.fullscreen = true; }
+    PollInputEvents();   // let the resize land so the first layout() already has the final framebuffer size
     layout();
 
     rmBegin();
@@ -201,8 +241,8 @@ int main(int argc, char **argv) {
             if (sShotPath[0]) saveShot();
             BeginDrawing();
             ClearBackground(BLACK);
-            DrawTexturePro(sRt.texture, (Rectangle){0, 0, (float) sRt.texture.width, (float) -sRt.texture.height},
-                           (Rectangle){(float) sOffX, (float) sOffY, W * sFit, H * sFit}, (Vector2){0, 0}, 0.f, WHITE);
+            DrawTextureRec(sRt.texture, (Rectangle){0, 0, (float) sRt.texture.width, (float) -sRt.texture.height},
+                           (Vector2){(float) sOffX, (float) sOffY}, WHITE);   // 1:1, integer offset
             EndDrawing();   // also polls input
             polled = true;
             framesWin++;

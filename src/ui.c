@@ -28,7 +28,7 @@ enum {
     B_ST_PREV, B_ST_NEXT,
     B_STATION0 = 100,            // .. +7
     B_ST_REMOVE0 = 120,          // .. +7
-    B_SET_TMO_DN = 200, B_SET_TMO_UP, B_SET_VIS_FFT, B_SET_VIS_SCOPE, B_SET_PANEL, B_SET_FULL, B_SET_TREND,
+    B_SET_TMO_DN = 200, B_SET_TMO_UP, B_SET_VIS_FFT, B_SET_VIS_RING, B_SET_PANEL, B_SET_FULL, B_SET_TREND,
     B_SR_FIELD = 300, B_SR_CLEAR, B_SR_KB, B_SR_PREV, B_SR_NEXT, B_SR_SHIFT, B_SR_BKSP, B_SR_SPACE, B_SR_DONE,
     B_SR_ROW0 = 320,             // .. +9
     B_KEY0 = 400,                // + ASCII
@@ -389,7 +389,7 @@ static void drawModeGroup(int x, int y, int sw, int h, int is) {
         else if (i == 2) iconSearch(cx, cy, is, c);
         else {
             iconBars(cx, cy - (h > 40 ? 4 : 0), is - 4, c);
-            if (h > 40) txt(F_TINY, m->vis.style == VIS_SCOPE ? "SCOPE" : "FFT", cx, y + h - 4, P_ACC, A_CENTER);
+            if (h > 40) txt(F_TINY, m->vis.style == VIS_RING ? "RING" : "FFT", cx, y + h - 4, P_ACC, A_CENTER);
         }
     }
 }
@@ -900,8 +900,8 @@ static void renderSettings(void) {
     txt(F_S9, "VISUALISER STYLE", 416, 98, C_DIM, A_LEFT);
     button(B_SET_VIS_FFT, 416, 112, 176, 64, m->vis.style == VIS_SPECTRUM ? RGB(24, 70, 52) : C_BTN, false);
     txt(F_B12, "SPECTRUM", 504, 151, m->vis.style == VIS_SPECTRUM ? C_GOOD : C_TEXT, A_CENTER);
-    button(B_SET_VIS_SCOPE, 604, 112, 176, 64, m->vis.style == VIS_SCOPE ? RGB(24, 70, 52) : C_BTN, false);
-    txt(F_B12, "SCOPE", 692, 151, m->vis.style == VIS_SCOPE ? C_GOOD : C_TEXT, A_CENTER);
+    button(B_SET_VIS_RING, 604, 112, 176, 64, m->vis.style == VIS_RING ? RGB(24, 70, 52) : C_BTN, false);
+    txt(F_B12, "RING", 692, 151, m->vis.style == VIS_RING ? C_GOOD : C_TEXT, A_CENTER);
 
     button(B_SET_PANEL, 8, 200, 254, 56, C_BTN, false);
     txt(F_B12, m->ui.panelCollapsed ? "PANEL: SLIM" : "PANEL: FULL", 135, 236, C_TEXT, A_CENTER);
@@ -1168,7 +1168,7 @@ static void dispatch(int id) {
             break;
         }
         case B_SET_VIS_FFT: m->vis.style = VIS_SPECTRUM; configMarkDirty(); break;
-        case B_SET_VIS_SCOPE: m->vis.style = VIS_SCOPE; configMarkDirty(); break;
+        case B_SET_VIS_RING: m->vis.style = VIS_RING; configMarkDirty(); break;
         case B_SET_PANEL: m->ui.panelCollapsed = !m->ui.panelCollapsed; configMarkDirty(); break;
         case B_SET_FULL: m->ui.fullscreen = !m->ui.fullscreen; break;   // applied by main.c
         case B_SET_TREND: netRefresh(); break;

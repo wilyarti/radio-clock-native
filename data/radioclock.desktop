@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Radio Clock
+GenericName=Internet Radio Alarm Clock
+Comment=World radio map, alarm clock and visualiser (desktop port of the ESP32 radio clock)
+Exec=radioclock
+Icon=radioclock
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=radio;internet radio;alarm;clock;stream;
+StartupWMClass=radioclock

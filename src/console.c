@@ -202,7 +202,13 @@ static void cVis(const char *a, char *o, size_t n) {
     Machine *m = &g_machine;
     int t;
     if (a && sscanf(a, "timeout %d", &t) == 1) { m->ui.visTimeoutSec = t < 0 ? 0 : t; configMarkDirty(); }
-    else if (a && (!strcasecmp(a, "scope"))) { m->vis.style = VIS_SCOPE; configMarkDirty(); }
+    else if (a && (!strcasecmp(a, "ring") || !strcasecmp(a, "scope"))) { m->vis.style = VIS_RING; configMarkDirty(); }   // scope: old name
+    else if (a && !strncasecmp(a, "ringpal", 7)) {
+        char b[256];
+        visRingPalCommand(a + 7);
+        say(o, n, "%s\n", visRingPalText(b, sizeof b));
+        return;
+    }
     else if (a && (!strcasecmp(a, "spectrum") || !strcasecmp(a, "fft"))) { m->vis.style = VIS_SPECTRUM; configMarkDirty(); }
     else if (a && !strcasecmp(a, "stats")) {
         say(o, n, "vis %.1f fps  ui %.1f fps  cpu %.1f%%\n", (double) m->vis.fps, (double) m->stats.fps, m->stats.cpuPct);
@@ -210,7 +216,7 @@ static void cVis(const char *a, char *o, size_t n) {
     }
     if (m->ui.mode != HM_VIS || m->ui.screen != SCR_MAIN || m->ui.overlay) { m->ui.mode = HM_CLOCK; uiSetMode(HM_VIS); }
     requestRedraw();
-    say(o, n, "visualiser %s, hide controls after %d s\n", m->vis.style == VIS_SCOPE ? "scope" : "spectrum", m->ui.visTimeoutSec);
+    say(o, n, "visualiser %s, hide controls after %d s\n", m->vis.style == VIS_RING ? "ring" : "spectrum", m->ui.visTimeoutSec);
 }
 static void cScreen(const char *a, char *o, size_t n) {
     char p[512];
@@ -255,7 +261,7 @@ static const Cmd kCmds[] = {
     {"search", "<text>", "Search search.bin and show the search screen", cSearch},
     {"worldmap", "", "World-map data status", cMap},
     {"map", "", "Alias for worldmap", cMap},
-    {"vis", "[spectrum|scope|timeout N|stats]", "Visualiser style / hide timeout, or switch to the visualiser", cVis},
+    {"vis", "[spectrum|ring|ringpal [lock|auto|0-3]|timeout N|stats]", "Visualiser style (FFT bars / RING), RING palette, hide timeout; or switch to the visualiser", cVis},
     {"screenshot", "[file.png]", "Save the 800x480 canvas (at window scale) as PNG", cScreen},
     {"stats", "", "Frame rate and CPU use", cStats},
     {"quit", "", "Save and exit", cQuit},

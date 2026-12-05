@@ -4,7 +4,11 @@
 #                   otherwise downloads raylib 5.5 into third_party/ and builds it statically)
 #   make RAYLIB=local   force the vendored raylib even if pkg-config finds one
 #   make run DATA=/path/to/sdcard     build and run against a data set (radiomap/ + radiodb/)
+#   make install [PREFIX=~/.local] [DATA=/path/to/data]   binary, .desktop entry and icons (DATA is written
+#                   into the installed user's config.ini as data_dir, so the app grid launcher finds the maps)
+#   make uninstall [PREFIX=~/.local]
 #   make clean / make distclean (distclean also drops third_party/)
+#   make icons      (maintainers) re-render data/*.png and src/icon_png.h from data/radioclock.svg
 #
 # The Radio Map readers rm_data.c / rm_parse.c / rm_history.c are shared with the firmware: they are
 # compiled straight from ../src (unchanged) so the SD formats can never drift between the two builds.
@@ -52,7 +56,7 @@ all: radioclock
 radioclock: $(RL_DEP) $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(RL_LIBS) $(MPV_LIBS) $(CURL_LIBS) -lm -lpthread
 
-obj/%.o: src/%.c src/rc.h $(RL_DEP) | obj
+obj/%.o: src/%.c src/rc.h src/icon_png.h $(RL_DEP) | obj
 	$(CC) $(CFLAGS) $(RL_CFLAGS) $(MPV_CFLAGS) $(CURL_CFLAGS) -DGIT_REV=\"$(GIT_REV)\" -c $< -o $@
 
 obj/fw_%.o: $(FW)/%.c | obj
@@ -70,6 +74,42 @@ $(RLDIR)/libraylib.a:
 	tar -C $(TP) -xzf $(TP)/raylib-$(RAYLIB_VER).tar.gz
 	$(MAKE) -C $(RLDIR) PLATFORM=PLATFORM_DESKTOP RAYLIB_LIBTYPE=STATIC
 
+PREFIX  ?= $(HOME)/.local
+BINDIR  := $(PREFIX)/bin
+APPDIR  := $(PREFIX)/share/applications
+ICONDIR := $(PREFIX)/share/icons/hicolor
+CFGDIR  := $(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME),$(HOME)/.config)/radioclock
+
+install: radioclock
+	install -Dm755 radioclock $(DESTDIR)$(BINDIR)/radioclock
+	install -Dm644 data/radioclock.desktop $(DESTDIR)$(APPDIR)/radioclock.desktop
+	sed -i 's|^Exec=.*|Exec=$(BINDIR)/radioclock|' $(DESTDIR)$(APPDIR)/radioclock.desktop
+	install -Dm644 data/radioclock.svg $(DESTDIR)$(ICONDIR)/scalable/apps/radioclock.svg
+	for s in 48 128 256; do install -Dm644 data/radioclock-$$s.png $(DESTDIR)$(ICONDIR)/$${s}x$${s}/apps/radioclock.png; done
+	@if [ -n "$(DATA)" ]; then \
+	  d=$$(realpath "$(DATA)"); test -d "$$d/radiomap" || { echo "DATA=$$d has no radiomap/ folder"; exit 1; }; \
+	  mkdir -p "$(CFGDIR)"; touch "$(CFGDIR)/config.ini"; \
+	  sed -i '/^data_dir=/d' "$(CFGDIR)/config.ini"; echo "data_dir=$$d" >> "$(CFGDIR)/config.ini"; \
+	  echo "data_dir=$$d written to $(CFGDIR)/config.ini"; fi
+	-command -v update-desktop-database >/dev/null && update-desktop-database -q $(DESTDIR)$(APPDIR)
+	-command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t -f $(DESTDIR)$(ICONDIR)
+	@echo "installed to $(PREFIX) (make sure $(BINDIR) is on PATH for a terminal launch)"
+
+uninstall:
+	rm -f $(DESTDIR)$(BINDIR)/radioclock $(DESTDIR)$(APPDIR)/radioclock.desktop
+	rm -f $(DESTDIR)$(ICONDIR)/scalable/apps/radioclock.svg
+	for s in 48 128 256; do rm -f $(DESTDIR)$(ICONDIR)/$${s}x$${s}/apps/radioclock.png; done
+	-command -v update-desktop-database >/dev/null && update-desktop-database -q $(DESTDIR)$(APPDIR)
+	-command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t -f $(DESTDIR)$(ICONDIR)
+	@echo "settings in $(CFGDIR) were left alone"
+
+icons:
+	for s in 48 128 256; do rsvg-convert -w $$s -h $$s data/radioclock.svg -o data/radioclock-$$s.png; done
+	python3 -c "d=open('data/radioclock-128.png','rb').read(); \
+	  rows=['    '+', '.join('0x%02x'%b for b in d[i:i+20])+',' for i in range(0,len(d),20)]; \
+	  open('src/icon_png.h','w').write('// Generated from data/radioclock-128.png by \x60make icon-header\x60 (window icon, embedded so the binary needs no files).\n' \
+	  + 'static const unsigned char kIconPng[%d] = {\n' % len(d) + '\n'.join(rows) + '\n};\n')"
+
 run: radioclock
 	./radioclock --data $(DATA)
 
@@ -79,4 +119,4 @@ clean:
 distclean: clean
 	rm -rf $(TP)
 
-.PHONY: all run clean distclean
+.PHONY: all run clean distclean install uninstall icons
