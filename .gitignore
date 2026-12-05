@@ -1,0 +1,4 @@
+# build products and the fetched raylib (rebuildable: `make`)
+/radioclock
+/obj/
+/third_party/
