@@ -3,22 +3,22 @@
 #   make            build ./radioclock (uses the system raylib via pkg-config if it has one,
 #                   otherwise downloads raylib 5.5 into third_party/ and builds it statically)
 #   make RAYLIB=local   force the vendored raylib even if pkg-config finds one
-#   make run DATA=/path/to/sdcard     build and run against a data set (radiomap/ + radiodb/)
+#   make run [DATA=data]    build and run against a data set (radiomap/ + radiodb/)
 #   make install [PREFIX=~/.local] [DATA=/path/to/data]   binary, .desktop entry and icons (DATA is written
 #                   into the installed user's config.ini as data_dir, so the app grid launcher finds the maps)
 #   make uninstall [PREFIX=~/.local]
 #   make clean / make distclean (distclean also drops third_party/)
-#   make icons      (maintainers) re-render data/*.png and src/icon_png.h from data/radioclock.svg
+#   make icons      (maintainers) re-render desktop/*.png and src/icon_png.h from desktop/radioclock.svg
 #
-# The Radio Map readers rm_data.c / rm_parse.c / rm_history.c are shared with the firmware: they are
-# compiled straight from ../src (unchanged) so the SD formats can never drift between the two builds.
+# The Radio Map readers src/fw/rm_data.c / rm_parse.c / rm_history.c are vendored unchanged from the
+# esp32RadioAlarmClock firmware, so the data-set formats are the same on the device and on the desktop.
 
 CC      ?= cc
 PKG     ?= pkg-config
 RAYLIB_VER := 5.5
 TP      := third_party
 RLDIR   := $(TP)/raylib-$(RAYLIB_VER)/src
-FW      := ../src
+FW      := src/fw
 
 CFLAGS  ?= -O2 -g
 override CFLAGS += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-format-truncation \
@@ -82,10 +82,10 @@ CFGDIR  := $(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME),$(HOME)/.config)/radiocloc
 
 install: radioclock
 	install -Dm755 radioclock $(DESTDIR)$(BINDIR)/radioclock
-	install -Dm644 data/radioclock.desktop $(DESTDIR)$(APPDIR)/radioclock.desktop
+	install -Dm644 desktop/radioclock.desktop $(DESTDIR)$(APPDIR)/radioclock.desktop
 	sed -i 's|^Exec=.*|Exec=$(BINDIR)/radioclock|' $(DESTDIR)$(APPDIR)/radioclock.desktop
-	install -Dm644 data/radioclock.svg $(DESTDIR)$(ICONDIR)/scalable/apps/radioclock.svg
-	for s in 48 128 256; do install -Dm644 data/radioclock-$$s.png $(DESTDIR)$(ICONDIR)/$${s}x$${s}/apps/radioclock.png; done
+	install -Dm644 desktop/radioclock.svg $(DESTDIR)$(ICONDIR)/scalable/apps/radioclock.svg
+	for s in 48 128 256; do install -Dm644 desktop/radioclock-$$s.png $(DESTDIR)$(ICONDIR)/$${s}x$${s}/apps/radioclock.png; done
 	@if [ -n "$(DATA)" ]; then \
 	  d=$$(realpath "$(DATA)"); test -d "$$d/radiomap" || { echo "DATA=$$d has no radiomap/ folder"; exit 1; }; \
 	  mkdir -p "$(CFGDIR)"; touch "$(CFGDIR)/config.ini"; \
@@ -104,14 +104,15 @@ uninstall:
 	@echo "settings in $(CFGDIR) were left alone"
 
 icons:
-	for s in 48 128 256; do rsvg-convert -w $$s -h $$s data/radioclock.svg -o data/radioclock-$$s.png; done
-	python3 -c "d=open('data/radioclock-128.png','rb').read(); \
+	for s in 48 128 256; do rsvg-convert -w $$s -h $$s desktop/radioclock.svg -o desktop/radioclock-$$s.png; done
+	python3 -c "d=open('desktop/radioclock-128.png','rb').read(); \
 	  rows=['    '+', '.join('0x%02x'%b for b in d[i:i+20])+',' for i in range(0,len(d),20)]; \
-	  open('src/icon_png.h','w').write('// Generated from data/radioclock-128.png by \x60make icon-header\x60 (window icon, embedded so the binary needs no files).\n' \
+	  open('src/icon_png.h','w').write('// Generated from desktop/radioclock-128.png by \x60make icons\x60 (window icon, embedded so the binary needs no files).\n' \
 	  + 'static const unsigned char kIconPng[%d] = {\n' % len(d) + '\n'.join(rows) + '\n};\n')"
 
+DATA ?=
 run: radioclock
-	./radioclock --data $(DATA)
+	./radioclock $(if $(DATA),--data $(DATA))
 
 clean:
 	rm -rf obj radioclock

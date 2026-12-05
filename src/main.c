@@ -132,7 +132,7 @@ int main(int argc, char **argv) {
         char exe[400] = "";
         const ssize_t L = readlink("/proc/self/exe", exe, sizeof exe - 1);
         if (L > 0) { exe[L] = 0; char *sl = strrchr(exe, '/'); if (sl) *sl = 0; }
-        const char *cands[] = {"%s/../tools/out", "%s/../tools/sdcard", "tools/out", "../tools/out", "tools/sdcard", "../tools/sdcard"};
+        const char *cands[] = {"%s/data", "data", "%s/../tools/out", "tools/out", "../tools/out", "tools/sdcard"};
         for (size_t i = 0; i < sizeof cands / sizeof cands[0] && !m->dataDir[0]; i++) {
             char d[512], probe[600];
             snprintf(d, sizeof d, cands[i], exe);
@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
                 free(r);
             }
         }
-        if (!m->dataDir[0]) snprintf(m->dataDir, sizeof m->dataDir, "%s", "tools/out");
+        if (!m->dataDir[0]) snprintf(m->dataDir, sizeof m->dataDir, "%s", "data");
         printf("[data] using %s (override with --data DIR)\n", m->dataDir);
     }
     if (strlen(m->dataDir) > 120)   // rm_data.c (shared with the firmware) builds paths in char[160]

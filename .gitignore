@@ -1,4 +1,10 @@
-# build products and the fetched raylib (rebuildable: `make`)
+# build products (rebuild with `make`)
 /radioclock
 /obj/
+# raylib downloaded and built by `make RAYLIB=local` / when no system raylib
 /third_party/
+# IDE build dirs
+cmake-build-*/
+# the data set built by tools/build_map_db.py (large; build your own)
+/data/
+__pycache__/

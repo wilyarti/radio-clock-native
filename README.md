@@ -1,81 +1,69 @@
-# Radio clock: Linux desktop port (C11)
+# Radio Clock (native)
 
-A desktop build of the esp32RadioAlarmClock P4 touch UI, written entirely in C11: **raylib** draws the UI,
-**libmpv** decodes the streams, **libcurl** fetches trending / flagged lists. The firmware's Radio Map readers
-(`../src/rm_data.c`, `rm_parse.c`, `rm_history.c`) are compiled unchanged, so the SD-card formats are shared.
+A world-radio alarm clock for the Linux desktop, written in C11 (raylib + libmpv + libcurl). It is a port of the
+ESP32-P4 radio alarm clock's 800×480 touch UI, data compatible with [Radio-browser](https://wilyarti.github.io/Radio-browser/).
 
-The UI is drawn on the firmware's 800×480 canvas (same coordinates as `src/ui_p4*.cpp/.inl`). The window is a
-fixed 800×480, or 800N×480N with `--scale N` (1..4), and is rendered at exactly 1:1 device pixels: the canvas is
-drawn at the whole-number scale N straight into a framebuffer-sized texture and copied without any stretching or
-filtering, fonts are rasterised once at that size and text sits on whole pixels. Full screen (F11 / `--fullscreen`)
-centres the canvas at the largest whole-number scale that fits, with black bars — never a fractional stretch.
-The mouse is the finger; there are keyboard shortcuts too.
+![Radio Clock: clock screen at scale 1](docs/screenshot.png)
 
-## Build and install (Ubuntu / Debian)
+## Build
+
+Ubuntu / Debian:
 
 ```sh
 sudo apt install build-essential pkg-config libmpv-dev libcurl4-openssl-dev fonts-freefont-ttf
-sudo apt install libraylib-dev        # if your release has it (Ubuntu 24.04 does not); otherwise:
+sudo apt install libraylib-dev     # where your release has it (Ubuntu 24.04 does not); otherwise:
 sudo apt install libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev
-cd ~/IdeaProjects/esp32RadioAlarmClock/linux
-make                                  # system raylib via pkg-config, or downloads + builds raylib 5.5 itself
-make install DATA=../tools/out        # ~/.local: binary, app-grid entry, icons; DATA is remembered
+make
 ```
 
-## Build and install (Fedora)
+Fedora:
 
 ```sh
 sudo dnf install gcc make pkgconf-pkg-config raylib-devel mpv-devel libcurl-devel gnu-free-sans-fonts
-cd ~/IdeaProjects/esp32RadioAlarmClock/linux
 make
-make install DATA=../tools/out
 ```
 
-(`mpv-devel` is the Fedora name; it also provides `mpv-libs-devel`.) Without `raylib-devel`, `make RAYLIB=local`
-downloads raylib 5.5 into `third_party/` and builds it (needs `libX11-devel libXrandr-devel libXinerama-devel
-libXcursor-devel libXi-devel mesa-libGL-devel`).
+`make` uses the system raylib through pkg-config. Without it (or with `make RAYLIB=local`) it downloads raylib 5.5
+into `third_party/` and builds it statically; that needs the X11 / GL headers above (Fedora: `libX11-devel
+libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel mesa-libGL-devel`).
 
-`make install` puts `radioclock` in `$PREFIX/bin` (PREFIX defaults to `~/.local`), `radioclock.desktop` in
-`$PREFIX/share/applications` and the icon (48/128/256 px + SVG) in `$PREFIX/share/icons/hicolor`, then refreshes
-the desktop and icon caches. "Radio Clock" then shows in the GNOME / KDE app grid; log out and in if it doesn't
-appear at once. `DATA=` writes `data_dir=` into `~/.config/radioclock/config.ini` so the launcher finds the maps
-(alternatively run it once from a terminal with `--data DIR`, which is remembered). `make uninstall` removes the
-files again (your settings stay). Run without installing: `./radioclock --data ../tools/out`.
+## Get the data
 
-The window's X11 class is `radioclock` (matches `StartupWMClass` in the .desktop file) and it sets its own icon.
-On Wayland sessions the app runs through XWayland: raylib can't set a Wayland app_id, so where GLFW offers both
-it is asked for its X11 backend, which GNOME matches by WM_CLASS.
+The world map, search and station lists come from a data set built from a clone of
+[Radio-browser](https://github.com/wilyarti/Radio-browser):
 
-## Data
-
-`--data DIR` points at the same tree the SD card has:
-
-```
-DIR/radiomap/  star.bin geo.bin world.bin neigh.bin   (tools/build_map_db.py)
-DIR/radiodb/   search.bin urls.bin                    (search, lists, MIX)
+```sh
+git clone https://github.com/wilyarti/Radio-browser ../Radio-browser
+python3 tools/build_map_db.py --site ../Radio-browser -o data
 ```
 
-Without `--data` it uses the last one given (saved in the config), else `../tools/out` or `../tools/sdcard`
-next to the binary, else `./tools/out`. Keep the path under ~120 characters (the shared `rm_data.c` builds
-file paths in a 160-byte buffer). The dataset hash check (star.bin vs search.bin vs neigh.bin, `RMSET1`) runs at
-start: Settings shows "matching" or "OUT OF DATE", and the world map shows the same warning as the firmware.
+This writes `data/radiomap/` (star, geo, world, neigh .bin) and `data/radiodb/` (search.bin, urls.bin), the same
+files the ESP32 reads from its SD card. `./data` next to the binary is found automatically.
 
-## Run options
+## Run
 
+```sh
+./radioclock                      # uses ./data, or the last --data given
+./radioclock --data /path/to/data # remembered in ~/.config/radioclock/config.ini
+./radioclock --scale 2            # fixed 1600x960 window (1..4, remembered; default = display DPI scale)
 ```
---data DIR      data set (remembered)
---scale N       window of 800N x 480N pixels, N = 1..4 (remembered). Default: the display's DPI scale
-                (X11 Xft.dpi / GLFW content scale), so a 2x HiDPI screen gets a real 1600x960 window
---fullscreen    full screen, centred at the largest whole-number scale that fits (F11 toggles)
---no-audio      decode with mpv but send the sound to a null sink (headless / tests)
---no-resume     do not resume the last stream
-```
-(`--width` / `--height` from the first version are accepted but ignored.)
 
-Settings, stations, alarm, volume, mode etc. live in `~/.config/radioclock/config.ini`
-(`$XDG_CONFIG_HOME/radioclock`), listen history in `history.bin` next to it.
-Fonts: FreeSans (then DejaVu / Liberation / fc-match); override with `RADIOCLOCK_FONT=/path/regular.ttf`
-and `RADIOCLOCK_FONT_BOLD=/path/bold.ttf`.
+The window is a fixed 800N×480N and is drawn 1:1 in device pixels. **F11** (or `--fullscreen`) goes full screen at
+the largest whole-number scale that fits. `--no-audio` decodes to a null sink; `help` on stdin lists the console
+commands.
+
+## Install
+
+```sh
+make install DATA=data      # PREFIX defaults to ~/.local
+make uninstall
+```
+
+This installs `bin/radioclock`, `share/applications/radioclock.desktop` and the icon (48/128/256 px PNG + SVG)
+under `share/icons/hicolor`, and refreshes the desktop and icon caches, so "Radio Clock" shows in the app grid
+with its icon (log out and in if it doesn't appear at once). `DATA=` saves the data path in the config so the
+launcher finds it. The window's X11 class is `radioclock` (matches `StartupWMClass`) and it sets its own icon.
+raylib can't set a Wayland app_id, so on Wayland it runs through XWayland and is matched by WM_CLASS.
 
 ## Keys
 
@@ -95,26 +83,6 @@ and `RADIOCLOCK_FONT_BOLD=/path/bold.ttf`.
 | Esc | back / close list |
 | Ctrl+Q | quit |
 
-## Console (stdin)
+## License
 
-Type commands in the terminal that started it (`help` lists them all; every command comes from one table in
-`src/console.c`): `mode`, `play [url|name]`, `stop`, `station N`, `next`, `prev`, `vol 0-21`, `volume 0-100`,
-`alarm HHMM [vol]`, `alarmOff`, `alarmStatus`, `alarmTest`, `listStations`, `addStation N url`, `nowPlaying`,
-`trending`, `history`, `foryou`, `suggested`, `similar`, `heart`, `mix [uuid]`, `playuuid`, `search`,
-`worldmap`, `vis [spectrum|ring|ringpal [lock|auto|0-3]|timeout N]`, `screenshot file.png`, `stats`, `quit`.
-
-## How the audio works
-
-mpv decodes to signed 16-bit 44.1 kHz stereo PCM into a FIFO (`ao=pcm`); a reader thread fills a ring buffer
-and raylib's audio stream (miniaudio: PipeWire / PulseAudio / ALSA) plays it, so the visualiser analyses
-exactly what you hear. Two styles, ported from `src/visualiser.cpp`: SPECTRUM (2048-point FFT, 64 log bands,
-68 dB adaptive window, falling peak caps) and RING (96 radial spokes of round discs around a bass-pulsed circle,
-the firmware's 54 dB auto-gain with +3 dB/octave treble tilt, four clock-face palettes cross-fading every 24 s). If no sound device
-opens, or with `--no-audio`, a null sink consumes the PCM at the real-time rate so streams still run.
-Volume is applied by mpv (firmware scale 0..21).
-
-## CPU
-
-No busy loop: raylib's frame pacing is off and the loop sleeps; input is polled every 15 ms and a frame is drawn
-only when something changed or the screen needs it (clock: once a second on the second; world map and lists:
-once a minute; visualiser: 30 fps; dragging: 60 fps).
+BSD 2-Clause, see [LICENSE](LICENSE). `src/fw/` holds the Radio Map readers from the ESP32 firmware, unchanged.
