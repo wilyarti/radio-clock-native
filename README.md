@@ -27,6 +27,16 @@ make
 into `third_party/` and builds it statically; that needs the X11 / GL headers above (Fedora: `libX11-devel
 libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel mesa-libGL-devel`).
 
+### Sentry listen telemetry (optional)
+
+When configured, the app sends one Sentry event at the end of each listening session with the number of audible
+seconds in `extra.listen_seconds`. It uses the existing libcurl dependency and sends events on a worker thread, so
+network requests do not block playback. No station name or stream URL is included. Without a configured DSN,
+telemetry is disabled.
+
+Create `src/SECRETS.h` from `src/SECRETS.h.example` and set your Sentry project DSN there. `SECRETS.h` is ignored
+to keep local configuration out of commits. A Sentry DSN is a client ingestion key, not a Sentry account API token.
+
 ### CMake / CLion
 
 ```sh

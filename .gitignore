@@ -1,13 +1,16 @@
-# build products (rebuild with `make`)
+# Build products (rebuild with `make`)
 /radioclock
 /obj/
 # raylib downloaded and built by `make RAYLIB=local` / when no system raylib
 /third_party/
 # IDE build dirs
 cmake-build-*/
-# the data set built by tools/build_map_db.py (large; build your own)
+# the data set built by `tools/build_map_db.py` (large; build your own)
 /data/
 __pycache__/
+
+# Local Sentry DSN; copy src/SECRETS.h.example to this path and configure it
+/src/SECRETS.h
 
 # CLion / JetBrains
 .idea/

@@ -6,8 +6,9 @@
 // the screen's own interval is due (uiFrameIntervalMs: 33 ms visualiser, 1 s clock, ...). PollInputEvents runs
 // exactly once per loop iteration (by hand, or inside EndDrawing) so no click edge is lost.
 //
-// The UI draws on a logical 800x480 canvas. It is rendered into a texture of 800s x 480s (s = the window's fit
-// scale, fonts loaded at s) through a Camera2D with zoom s, then blitted letterboxed: crisp at any window size.
+// The canvas is drawn at an INTEGER scale k into a render texture of exactly 800k x 480k device pixels and copied
+// 1:1 (POINT filter, integer offset) into the framebuffer: no resampling anywhere, so text and lines stay sharp.
+// Windowed, the window is exactly 800N x 480N; full screen letterboxes at the largest integer k that fits.
 #include "rc.h"
 #include "rlgl.h"
 #include "icon_png.h"
@@ -22,6 +23,11 @@
 #include <time.h>
 
 Machine g_machine;
+
+// Sentry hooks are implemented in net.c and are no-ops when src/SECRETS.h has no DSN.
+void sentryBegin(void);
+void sentryListenTick(void);
+void sentryShutdown(void);
 
 // GLFW's init hint, if the GLFW inside / beside raylib exports it (weak: absent = not called)
 extern void glfwInitHint(int hint, int value) __attribute__((weak));
@@ -164,7 +170,7 @@ int main(int argc, char **argv) {
         Image icon = LoadImageFromMemory(".png", kIconPng, (int) sizeof kIconPng);
         if (icon.data) { SetWindowIcon(icon); UnloadImage(icon); }
     }
-    {   // window size: 800N x 480N, N from --scale / config, else the display's DPI scale; never larger than the monitor
+    {   // window size: 800N x 480N, N from --scale / config, else the display's DPI; never larger than monitor
         const int mon = GetCurrentMonitor();
         const Vector2 dpi = GetWindowScaleDPI();
         int n = m->winScale;
@@ -189,6 +195,7 @@ int main(int argc, char **argv) {
     rmBegin();
     if (!audioInit(m->noAudio)) fprintf(stderr, "[audio] mpv unavailable: playback disabled\n");
     netBegin();
+    sentryBegin();
     consoleBegin();
     printf("radioclock " GIT_REV ": type 'help' for commands\n");
     if (resume && !m->audio.stopped && (m->audio.stream[0] || m->currentStation >= 0)) startRadio();
@@ -214,6 +221,7 @@ int main(int argc, char **argv) {
 
         consolePoll();
         audioPoll();
+        sentryListenTick();
         netPoll();
         uiInput();
         uiTick();
@@ -223,7 +231,7 @@ int main(int argc, char **argv) {
 
         const int interval = uiFrameIntervalMs();
         bool due = now - lastFrame >= (uint32_t) interval;
-        if (interval >= 1000) {   // clocks: redraw on the wall-clock second / minute boundary, not N ms after the last frame
+        if (interval >= 1000) {   // clocks: redraw on the wall-clock second / minute boundary, not N ms after last frame
             static time_t lastSlot;
             const time_t slot = time(NULL) / (interval / 1000);
             due = slot != lastSlot;
@@ -264,6 +272,8 @@ int main(int argc, char **argv) {
         if (m->ui.redraw) wait = 0;
         sleepMs(wait);
     }
+    sentryListenTick();
+    sentryShutdown();
     if (m->dirty) configSave();
     rmHistorySaveNow();
     audioShutdown();

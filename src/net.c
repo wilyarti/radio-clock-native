@@ -8,6 +8,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__has_include)
+#  if __has_include("SECRETS.h")
+#    include "SECRETS.h"
+#  endif
+#endif
+#ifndef SENTRY_DSN
+#define SENTRY_DSN ""
+#endif
 
 #define kTrendUrl "https://wilyarti.github.io/Radio-browser/trending.json"
 #define kFlagUrl  "https://wilyarti.github.io/Radio-browser/flagged.json"
@@ -139,3 +150,171 @@ void netPoll(void) {
 }
 
 const char (*netFlagged(void))[40] { return (const char (*)[40]) sFlagged; }
+
+// Sentry envelope sender. The DSN is intentionally loaded from the local, ignored
+// SECRETS.h; listen sessions are queued and posted off the UI thread using libcurl.
+#define SENTRY_QUEUE_CAP 32
+#define SENTRY_ENVELOPE_CAP 1024
+static struct { uint32_t seconds; } sSentryQueue[SENTRY_QUEUE_CAP];
+static unsigned sSentryHead, sSentryTail;
+static pthread_mutex_t sSentryMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sSentryCv = PTHREAD_COND_INITIALIZER;
+static pthread_t sSentryThread;
+static bool sSentryStarted, sSentryStopping;
+static bool sListenActive;
+static uint32_t sListenLastMs, sListenAccumMs;
+static char sListenStream[kUrlMax];
+
+static bool sentryDsnParts(char *endpoint, size_t endpointN, char *publicKey, size_t keyN) {
+    const char *dsn = SENTRY_DSN;
+    if (strncmp(dsn, "https://", 8) != 0) return false;
+    const char *authority = dsn + 8;
+    const char *at = strchr(authority, '@');
+    const char *path = at ? strchr(at + 1, '/') : NULL;
+    const char *project = path ? strrchr(path, '/') : NULL;
+    if (!at || !path || !project || !project[1] || project == path) return false;
+    const size_t keyLen = (size_t) (at - authority);
+    const size_t hostLen = (size_t) (path - (at + 1));
+    const size_t prefixLen = (size_t) (project - path);
+    if (!keyLen || !hostLen || keyLen >= keyN) return false;
+    char host[256], prefix[256];
+    if (hostLen >= sizeof host || prefixLen >= sizeof prefix) return false;
+    memcpy(publicKey, authority, keyLen);
+    publicKey[keyLen] = 0;
+    memcpy(host, at + 1, hostLen);
+    host[hostLen] = 0;
+    memcpy(prefix, path, prefixLen);
+    prefix[prefixLen] = 0;
+    const int n = snprintf(endpoint, endpointN, "https://%s%s/api/%s/envelope/", host, prefix, project + 1);
+    return n > 0 && (size_t) n < endpointN;
+}
+
+static void sentryEventId(char out[33]) {
+    unsigned char bytes[16];
+    FILE *f = fopen("/dev/urandom", "rb");
+    const bool got = f && fread(bytes, 1, sizeof bytes, f) == sizeof bytes;
+    if (f) fclose(f);
+    if (!got) {
+        uint64_t seed = (uint64_t) time(NULL) ^ ((uint64_t) getpid() << 32) ^ (uintptr_t) out;
+        for (size_t i = 0; i < sizeof bytes; i++) { seed = seed * 6364136223846793005ULL + 1; bytes[i] = (unsigned char) (seed >> 32); }
+    }
+    for (size_t i = 0; i < sizeof bytes; i++) snprintf(out + i * 2, 3, "%02x", bytes[i]);
+    out[32] = 0;
+}
+
+static void sentrySendListen(uint32_t seconds) {
+    char endpoint[512], key[128], eventId[33], timestamp[32];
+    if (!sentryDsnParts(endpoint, sizeof endpoint, key, sizeof key)) return;
+    sentryEventId(eventId);
+    time_t now = time(NULL);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    strftime(timestamp, sizeof timestamp, "%Y-%m-%dT%H:%M:%SZ", &tm);
+
+    char envelope[SENTRY_ENVELOPE_CAP];
+    const int n = snprintf(envelope, sizeof envelope,
+        "{\"event_id\":\"%s\",\"sent_at\":\"%s\",\"sdk\":{\"name\":\"radio-clock-native\",\"version\":\"1\"}}\n"
+        "{\"type\":\"event\",\"content_type\":\"application/json\"}\n"
+        "{\"event_id\":\"%s\",\"timestamp\":\"%s\",\"platform\":\"c\",\"level\":\"info\",\"logger\":\"radioclock.listen\",\"message\":\"Radio listen session\",\"extra\":{\"listen_seconds\":%u}}\n",
+        eventId, timestamp, eventId, timestamp, seconds);
+    if (n <= 0 || (size_t) n >= sizeof envelope) return;
+
+    char auth[256];
+    snprintf(auth, sizeof auth, "X-Sentry-Auth: Sentry sentry_version=7, sentry_client=radio-clock-native/1, sentry_key=%s", key);
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/x-sentry-envelope");
+    headers = curl_slist_append(headers, auth);
+    CURL *curl = curl_easy_init();
+    if (curl) {
+        curl_easy_setopt(curl, CURLOPT_URL, endpoint);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, envelope);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long) n);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "radio-clock-native/1");
+        (void) curl_easy_perform(curl); // telemetry failures must not affect playback
+        curl_easy_cleanup(curl);
+    }
+    curl_slist_free_all(headers);
+}
+
+static void *sentryWorker(void *unused) {
+    (void) unused;
+    for (;;) {
+        pthread_mutex_lock(&sSentryMu);
+        while (sSentryHead == sSentryTail && !sSentryStopping) pthread_cond_wait(&sSentryCv, &sSentryMu);
+        if (sSentryHead == sSentryTail && sSentryStopping) { pthread_mutex_unlock(&sSentryMu); break; }
+        const uint32_t seconds = sSentryQueue[sSentryHead].seconds;
+        sSentryHead = (sSentryHead + 1) % SENTRY_QUEUE_CAP;
+        pthread_mutex_unlock(&sSentryMu);
+        sentrySendListen(seconds);
+    }
+    return NULL;
+}
+
+void sentryBegin(void) {
+    char endpoint[512], key[128];
+    if (!sentryDsnParts(endpoint, sizeof endpoint, key, sizeof key)) return;
+    if (pthread_create(&sSentryThread, NULL, sentryWorker, NULL) == 0) sSentryStarted = true;
+}
+
+static void sentryQueueListen(uint32_t ms) {
+    if (!sSentryStarted || ms < 1000) return;
+    pthread_mutex_lock(&sSentryMu);
+    const unsigned next = (sSentryTail + 1) % SENTRY_QUEUE_CAP;
+    if (next != sSentryHead) {
+        sSentryQueue[sSentryTail].seconds = ms / 1000;
+        sSentryTail = next;
+        pthread_cond_signal(&sSentryCv);
+    }
+    pthread_mutex_unlock(&sSentryMu);
+}
+
+void sentryListenTick(void) {
+    if (!sSentryStarted) return;
+    Machine *m = &g_machine;
+    const uint32_t now = millis();
+    const bool wanted = m->audio.playing && m->audio.stream[0];
+    const bool sameStream = sListenActive && wanted && strcmp(sListenStream, m->audio.stream) == 0;
+    if (sListenActive && !sameStream) {
+        if (m->audio.sound) {
+            const uint32_t dt = now - sListenLastMs;
+            if (dt < 120000) sListenAccumMs += dt;
+        }
+        sentryQueueListen(sListenAccumMs);
+        sListenActive = false;
+        sListenAccumMs = 0;
+    }
+    if (wanted && !sListenActive) {
+        snprintf(sListenStream, sizeof sListenStream, "%s", m->audio.stream);
+        sListenActive = true;
+        sListenLastMs = now;
+    } else if (sListenActive) {
+        const uint32_t dt = now - sListenLastMs;
+        if (m->audio.sound && dt < 120000) sListenAccumMs += dt;
+        sListenLastMs = now;
+    }
+}
+
+void sentryShutdown(void) {
+    if (!sSentryStarted) return;
+    // Queue the final session before asking the worker to drain and exit.
+    Machine *m = &g_machine;
+    const uint32_t now = millis();
+    if (sListenActive) {
+        if (m->audio.sound) {
+            const uint32_t dt = now - sListenLastMs;
+            if (dt < 120000) sListenAccumMs += dt;
+        }
+        sentryQueueListen(sListenAccumMs);
+        sListenActive = false;
+    }
+    pthread_mutex_lock(&sSentryMu);
+    sSentryStopping = true;
+    pthread_cond_signal(&sSentryCv);
+    pthread_mutex_unlock(&sSentryMu);
+    pthread_join(sSentryThread, NULL);
+    sSentryStarted = false;
+}
