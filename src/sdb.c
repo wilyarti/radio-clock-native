@@ -109,7 +109,10 @@ static const char *nthCstr(const char *blob, uint32_t len, unsigned idx) {
 static void scopy(char *dst, size_t n, const char *src) {
     if (!n) return;
     size_t L = src ? strlen(src) : 0;
-    if (L >= n) L = n - 1;
+    if (L >= n) {
+        L = n - 1;
+        while (L > 0 && ((uint8_t) src[L] & 0xC0) == 0x80) L--;
+    }
     if (L) memcpy(dst, src, L);
     dst[L] = 0;
 }
@@ -371,17 +374,78 @@ static void consider(Hit *hits, int *nh, int maxOut, uint32_t clicks, uint32_t r
     }
 }
 
-// Name search, most-clicked first (trigram candidate list for >= 3 alphanumerics, else a memchr walk).
+static uint32_t utf8FoldCp(const uint8_t **pp) {
+    const uint8_t *p = *pp;
+    uint32_t cp = *p++;
+    if (cp >= 0x80) {
+        if ((cp & 0xE0) == 0xC0 && (p[0] & 0xC0) == 0x80) {
+            cp = ((cp & 0x1F) << 6) | (p[0] & 0x3F);
+            p += 1;
+        } else if ((cp & 0xF0) == 0xE0 && (p[0] & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80) {
+            cp = ((cp & 0x0F) << 12) | ((uint32_t) (p[0] & 0x3F) << 6) | (p[1] & 0x3F);
+            p += 2;
+        } else if ((cp & 0xF8) == 0xF0 && (p[0] & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            cp = ((cp & 0x07) << 18) | ((uint32_t) (p[0] & 0x3F) << 12) | ((uint32_t) (p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            p += 3;
+        }
+    }
+    *pp = p;
+    if (cp >= 'A' && cp <= 'Z') cp += 32;
+    else if ((cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xDE)) cp += 32;   // Latin-1
+    else if (cp >= 0x0391 && cp <= 0x03AB && cp != 0x03A2) cp += 32;               // Greek
+    else if (cp >= 0x0410 && cp <= 0x042F) cp += 32;                               // Cyrillic А..Я
+    else if (cp == 0x0401) cp = 0x0451;                                            // Ё -> ё
+    else if (cp >= 0x0400 && cp <= 0x040F) cp += 80;                               // Cyrillic Ext
+    return cp;
+}
+
+static int utf8DecodeFolded(const char *s, uint32_t *out, int cap) {
+    int n = 0;
+    const uint8_t *p = (const uint8_t *) s;
+    while (*p && n < cap) out[n++] = utf8FoldCp(&p);
+    return n;
+}
+
+static bool hasNonAscii(const char *s) {
+    for (const uint8_t *p = (const uint8_t *) s; p && *p; p++) if (*p >= 0x80) return true;
+    return false;
+}
+
+// Name search, most-clicked first (trigram candidate list for >= 3 alphanumerics, else a memchr walk;
+// non-ASCII UTF-8 queries scan the UTF-8 labels blob directly with Unicode case folding).
 int sdbSearch(const char *name, uint32_t *recOut, int maxOut, uint32_t *total) {
     if (total) *total = 0;
     if (!sdbLoaded() || maxOut <= 0) return -1;
-    char q[80];
-    foldQuery(name ? name : "", q, sizeof q);
     Hit *hits = malloc(sizeof(Hit) * (size_t) (maxOut + 1));
     if (!hits) return -1;
     int nh = 0;
     uint32_t matches = 0;
     const uint32_t N = S.hdr->nStations;
+    if (name && hasNonAscii(name)) {
+        uint32_t qcp[80], lcp[160];
+        const int qlen = utf8DecodeFolded(name, qcp, 80);
+        if (qlen > 0) {
+            for (uint32_t i = 0; i < N; i++) {
+                const char *lab = blobStr(S.labels, S.recs[i].labelOff, S.labelsLen);
+                const int llen = utf8DecodeFolded(lab, lcp, 160);
+                if (llen < qlen) continue;
+                bool ok = false;
+                for (int a = 0; a <= llen - qlen; a++) {
+                    if (lcp[a] != qcp[0]) continue;
+                    int k = 1;
+                    while (k < qlen && lcp[a + k] == qcp[k]) k++;
+                    if (k == qlen) { ok = true; break; }
+                }
+                if (ok) { matches++; consider(hits, &nh, maxOut, S.recs[i].clicks, i); }
+            }
+        }
+        for (int i = 0; i < nh; i++) recOut[i] = hits[i].rec;
+        free(hits);
+        if (total) *total = matches;
+        return nh;
+    }
+    char q[80];
+    foldQuery(name ? name : "", q, sizeof q);
     const size_t qn = strlen(q);
     if (!q[0]) {
         for (uint32_t i = 0; i < N; i++) { matches++; consider(hits, &nh, maxOut, S.recs[i].clicks, i); }

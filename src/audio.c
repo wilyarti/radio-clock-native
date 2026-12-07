@@ -287,6 +287,29 @@ static uint32_t visibleHash(void) {
     return h;
 }
 
+static bool hasCi(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    return strcasestr(hay, needle) != NULL;
+}
+
+static const char *classifyError(const char *msg) {
+    if (!msg || !msg[0]) return "failed";
+    if (hasCi(msg, "404") || hasCi(msg, "not found")) return "not found";
+    if (hasCi(msg, "451") || hasCi(msg, "region") || hasCi(msg, "geo")) return "not available in your region";
+    if (hasCi(msg, "403") || hasCi(msg, "401") || hasCi(msg, "forbidden") || hasCi(msg, "unauthorized") ||
+        hasCi(msg, "access denied"))
+        return "access denied";
+    if (hasCi(msg, "format") || hasCi(msg, "codec") || hasCi(msg, "unrecognized") || hasCi(msg, "demux") ||
+        hasCi(msg, "decode") || hasCi(msg, "no audio"))
+        return "unplayable format";
+    if (hasCi(msg, "timeout") || hasCi(msg, "timed out") || hasCi(msg, "connection") || hasCi(msg, "network") ||
+        hasCi(msg, "resolve") || hasCi(msg, "refused") || hasCi(msg, "reset") || hasCi(msg, "unreachable") ||
+        hasCi(msg, "tls") || hasCi(msg, "ssl") || hasCi(msg, "500") || hasCi(msg, "502") || hasCi(msg, "503") ||
+        hasCi(msg, "504"))
+        return "connection problem";
+    return "failed";
+}
+
 void audioPoll(void) {
     if (!sMpv) return;
     const uint32_t before = visibleHash();
@@ -344,7 +367,7 @@ void audioPoll(void) {
                     g_machine.audio.playing = false;
                     g_machine.audio.stopped = true;
                     g_machine.audio.buffering = -1;
-                    rmOnStop();
+                    rmOnStreamError(classifyError(g_machine.audio.error));
                 } else if (e->reason == MPV_END_FILE_REASON_EOF) {
                     // a live stream ended (server or network dropped it): reconnect, it is not the station's fault
                     if (sRetries < 5) {
@@ -355,7 +378,7 @@ void audioPoll(void) {
                         g_machine.audio.playing = false;
                         g_machine.audio.stopped = true;
                         uiWarn("Stream ended", 4000);
-                        rmOnStop();
+                        rmOnStreamError("connection problem");
                     }
                 }
                 break;
@@ -369,12 +392,13 @@ void audioPoll(void) {
     }
     // "sound" = PCM reached the ring in the last half second; that also ends "Connecting..."
     const uint32_t last = atomic_load(&sLastPcmMs);
+    const bool prevSound = g_machine.audio.sound;
     const bool sound = g_machine.audio.playing && last && (millis() - last) < 600 && last >= g_machine.audio.startMs;
-    if (sound != g_machine.audio.sound) { g_machine.audio.sound = sound; requestRedraw(); }
+    if (sound != prevSound) { g_machine.audio.sound = sound; requestRedraw(); }
     if (sound) {
         if (g_machine.audio.buffering >= 0) { g_machine.audio.buffering = -1; requestRedraw(); }
         g_machine.audio.lastPcmMs = last;
-        if (!g_machine.rm.heard) g_machine.rm.heard = true;
+        if (!prevSound || !g_machine.rm.heard || g_machine.rm.ttfsActive) rmOnSound();
     }
     if (visibleHash() != before) requestRedraw();
 }

@@ -10,7 +10,7 @@ ESP32-P4 radio alarm clock's 800×480 touch UI, data compatible with [Radio-brow
 Ubuntu / Debian:
 
 ```sh
-sudo apt install build-essential pkg-config libmpv-dev libcurl4-openssl-dev fonts-freefont-ttf
+sudo apt install build-essential pkg-config libmpv-dev libcurl4-openssl-dev libfreetype-dev libfontconfig-dev fonts-freefont-ttf
 sudo apt install libraylib-dev     # where your release has it (Ubuntu 24.04 does not); otherwise:
 sudo apt install libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev
 make
@@ -19,7 +19,7 @@ make
 Fedora:
 
 ```sh
-sudo dnf install gcc make pkgconf-pkg-config raylib-devel mpv-devel libcurl-devel gnu-free-sans-fonts
+sudo dnf install gcc make pkgconf-pkg-config raylib-devel mpv-devel libcurl-devel freetype-devel fontconfig-devel gnu-free-sans-fonts
 make
 ```
 

@@ -11,3 +11,6 @@ __pycache__/
 
 # CLion / JetBrains
 .idea/
+
+# local secrets (Sentry DSN, etc.)
+src/SECRETS.h

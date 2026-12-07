@@ -54,6 +54,8 @@ void configDefaults(void) {
     m->ui.stRemoveSlot = -1;
     m->ui.listRows = 5;
     m->rm.selStar = m->rm.selGeo = -1;
+    m->rm.playFg = true;
+    m->sentry.enabled = true;
     m->vis.style = VIS_SPECTRUM;
     m->vis.specPeak = -40.f;
     m->vis.ref = -30.f;
@@ -81,7 +83,8 @@ void configLoad(void) {
         const char *k = line, *v = eq + 1;
         int slot;
         if (sscanf(k, "station_%d", &slot) == 1 && slot >= 0 && slot < kMaxStations) snprintf(m->stationUrl[slot], kUrlMax, "%s", v);
-        else if (sscanf(k, "stname_%d", &slot) == 1 && slot >= 0 && slot < kMaxStations) snprintf(m->stationName[slot], 64, "%s", v);
+        else if (sscanf(k, "stname_%d", &slot) == 1 && slot >= 0 && slot < kMaxStations)
+            snprintf(m->stationName[slot], sizeof m->stationName[slot], "%s", v);
         else if (!strcmp(k, "volume")) m->audio.volume = atoi(v);
         else if (!strcmp(k, "currentStation")) m->currentStation = atoi(v);
         else if (!strcmp(k, "currentStream")) snprintf(m->audio.stream, kUrlMax, "%s", v);
@@ -99,6 +102,7 @@ void configLoad(void) {
         else if (!strcmp(k, "data_dir")) { if (!m->dataDir[0]) snprintf(m->dataDir, sizeof m->dataDir, "%s", v); }
         else if (!strcmp(k, "scale")) { if (!m->winScale) m->winScale = atoi(v); }
         else if (!strcmp(k, "trendingWin")) m->rm.trendingWin = atoi(v) ? 1 : 0;
+        else if (!strcmp(k, "sentry_enabled")) m->sentry.enabled = atoi(v) != 0;
     }
     fclose(f);
     if (m->audio.volume < 0 || m->audio.volume > 21) m->audio.volume = 10;
@@ -122,8 +126,9 @@ void configSave(void) {
     fprintf(f, "playUuid=%s\nplayName=%s\n", m->rm.playUuid, m->rm.playName);
     fprintf(f, "alarm_hours=%d\nalarm_minutes=%d\nalarm_enabled=%d\nalarm_volume=%d\n", m->alarmHours, m->alarmMinutes,
             m->alarmEnabled ? 1 : 0, m->alarmVolume);
-    fprintf(f, "mode=%d\npanelCollapsed=%d\nvisTimeout=%d\nvisStyle=%d\ntrendingWin=%d\n", m->ui.mode,
-            m->ui.panelCollapsed ? 1 : 0, m->ui.visTimeoutSec, m->vis.style, m->rm.trendingWin);
+    fprintf(f, "mode=%d\npanelCollapsed=%d\nvisTimeout=%d\nvisStyle=%d\ntrendingWin=%d\nsentry_enabled=%d\n", m->ui.mode,
+            m->ui.panelCollapsed ? 1 : 0, m->ui.visTimeoutSec, m->vis.style, m->rm.trendingWin,
+            m->sentry.enabled ? 1 : 0);
     if (m->dataDir[0]) fprintf(f, "data_dir=%s\n", m->dataDir);
     if (m->winScale) fprintf(f, "scale=%d\n", m->winScale);
     for (int i = 0; i < kMaxStations; i++) {

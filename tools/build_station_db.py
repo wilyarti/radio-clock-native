@@ -164,6 +164,33 @@ def to_ascii(s: str, lower: bool = False) -> str:
     return "".join(out)
 
 
+def clean_utf8(s: str, max_bytes: int = MAX_NAME) -> str:
+    """Normalise whitespace/control chars while preserving full UTF-8 scripts, clamped to max_bytes."""
+    if not s:
+        return ""
+    out = []
+    last_space = True
+    for ch in s:
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F or ch.isspace():
+            if last_space:
+                continue
+            last_space = True
+            out.append(" ")
+        else:
+            last_space = False
+            out.append(ch)
+    while out and out[-1] == " ":
+        out.pop()
+    raw = "".join(out).encode("utf-8", errors="ignore")
+    if len(raw) <= max_bytes:
+        return raw.decode("utf-8")
+    cut = max_bytes
+    while cut > 0 and (raw[cut] & 0xC0) == 0x80:
+        cut -= 1
+    return raw[:cut].decode("utf-8", errors="ignore").rstrip()
+
+
 def align4(n: int) -> int:
     return (n + 3) & ~3
 
@@ -597,14 +624,15 @@ def normalize_station(o: dict) -> dict | None:
     url = str(url).strip()
     if not good_url(url):
         return None
-    name = to_ascii(str(o.get("name") or ""), lower=False)
+    raw_name = str(o.get("name") or "")
+    name = clean_utf8(raw_name, MAX_NAME)
     if not name:
         name = "(unnamed)"
-    key = to_ascii(str(o.get("name") or name), lower=True)
+    key = to_ascii(raw_name or name, lower=True)
     if not key:
         key = "unnamed"
     cc = "".join(ch for ch in str(o.get("countrycode") or o.get("iso_3166_1") or "").upper() if ch.isalpha())[:2]
-    country = to_ascii(str(o.get("country") or ""), lower=False)
+    country = clean_utf8(str(o.get("country") or ""), 44)
     if not country and cc:
         country = cc  # official daily dump has ISO codes but no country names
     lang_src = o.get("language")
@@ -647,12 +675,12 @@ def normalize_station(o: dict) -> dict | None:
     clicks = clickcount if clickcount > 0 else votes
     return {
         "uuid": uuid,
-        "name": name[:MAX_NAME],
+        "name": name,
         "key": key[:MAX_NAME],
         "url": url,
         "url_key": canon_url(url),
         "cc": cc,
-        "country": country[:44],
+        "country": country,
         "langs": langs[:3],
         "tags": tags[:8],  # first 8 unique; records store 3
         "codec": codec or "unknown",
@@ -829,20 +857,23 @@ def build(rows: list[dict], outdir: str, updated: int, *, keep_all_uuids: bool =
             raise SystemExit(f"URL dictionary round-trip failed: {u!r}")
 
     # ---- blobs (search.bin payload) ----
-    def pack_cstr_blob(strings: list[str]) -> tuple[bytes, list[int]]:
+    def pack_cstr_blob(strings: list[str], utf8: bool = False) -> tuple[bytes, list[int]]:
         buf = bytearray()
         offs = []
         for s in strings:
             offs.append(len(buf))
-            buf.extend(s.encode("ascii", errors="replace"))
+            if utf8:
+                buf.extend(s.encode("utf-8", errors="ignore"))
+            else:
+                buf.extend(s.encode("ascii", errors="replace"))
             buf.append(0)
         while len(buf) % 4:
             buf.append(0)
         return bytes(buf), offs
 
     names_blob, name_off = pack_cstr_blob([s["key"] for s in stations])
-    labels_blob, label_off = pack_cstr_blob([s["name"] for s in stations])
-    country_blob, country_name_off = pack_cstr_blob([c["name"] for c in countries])
+    labels_blob, label_off = pack_cstr_blob([s["name"] for s in stations], utf8=True)
+    country_blob, country_name_off = pack_cstr_blob([c["name"] for c in countries], utf8=True)
     lang_blob, lang_name_off = pack_cstr_blob([L["name"] for L in languages])
     tag_blob, tag_name_off = pack_cstr_blob([t["name"] for t in tags])
     codec_blob, codec_off = pack_cstr_blob(codecs)

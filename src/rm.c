@@ -75,22 +75,42 @@ void rmMeta(const RdbStation *st, char *out, size_t n) {
     snprintf(out, n, "%s|%s%s%s|%s", st->country[0] ? st->country : st->cc, st->codec, st->hls ? " HLS" : "", br, st->lang);
 }
 
-// ---- listen accounting -> history.bin (the firmware also reports listen_s to Sentry; skipped here) ----
+static bool isHlsUrl(const char *url) {
+    if (!url) return false;
+    for (const char *p = url; *p; p++) {
+        if (p[0] == '.' && (p[1] == 'm' || p[1] == 'M') && p[2] == '3' &&
+            (p[3] == 'u' || p[3] == 'U') && p[4] == '8')
+            return true;
+    }
+    return false;
+}
+
+static void finishTtfs(const char *outcome) {
+    Machine *m = &g_machine;
+    if (!m->rm.ttfsActive) return;
+    const uint32_t dt = millis() - m->rm.ttfsStartMs;
+    const char *codec = m->rm.ttfsCodec[0] ? m->rm.ttfsCodec : (m->audio.codec[0] ? m->audio.codec : "unknown");
+    sentryMetricTtfs(outcome, m->rm.ttfsHls, codec, (double) dt);
+    m->rm.ttfsActive = false;
+}
+
+// ---- listen accounting -> history.bin + Sentry listen_s (30 s batches + stop / switch / focus) ----
 static void flushListen(int end) {
     Machine *m = &g_machine;
     if (!m->rm.listenOpen) return;
     const uint32_t now = millis();
-    if (m->rm.heard && m->audio.sound) {
-        if (m->rm.lastListenMs) {
-            const uint32_t dt = now - m->rm.lastListenMs;
-            if (dt < 120000) m->rm.listenAccumMs += dt;
-        }
+    if (m->rm.heard && m->audio.sound && m->rm.lastListenMs) {
+        const uint32_t dt = now - m->rm.lastListenMs;
+        if (dt < 120000) m->rm.listenAccumMs += dt;
     }
     m->rm.lastListenMs = now;
     const uint32_t add = m->rm.listenAccumMs - m->rm.listenFlushedMs;
     uint8_t u[16];
     if (add >= 250 && rmParseUuid(m->rm.playUuid, u)) {
         rmHistoryNote(u, (add + 50) / 100, 0, 0, unixNow());
+        const char *codec = m->rm.playCodec[0] ? m->rm.playCodec : m->audio.codec;
+        sentryMetricListen(m->rm.playUuid, m->rm.playName, m->rm.playLang, m->rm.playCc, codec, m->rm.playFg,
+                           (double) add / 1000.0);
         m->rm.listenFlushedMs += add;
     }
     if (end) {
@@ -100,29 +120,98 @@ static void flushListen(int end) {
     }
 }
 
-void rmOnPlayStart(const char *uuid, const char *name, const char *lang, const char *cc, const char *codec) {
+void rmOnPlayStart(const char *uuid, const char *name, const char *lang, const char *cc, const char *codec, bool hls) {
     Machine *m = &g_machine;
     flushListen(1);
+    finishTtfs("superseded");
     snprintf(m->rm.playUuid, sizeof m->rm.playUuid, "%s", uuid ? uuid : "");
     snprintf(m->rm.playName, sizeof m->rm.playName, "%s", name ? name : "");
     snprintf(m->rm.playLang, sizeof m->rm.playLang, "%s", lang ? lang : "");
     snprintf(m->rm.playCc, sizeof m->rm.playCc, "%s", cc ? cc : "");
     snprintf(m->rm.playCodec, sizeof m->rm.playCodec, "%s", codec ? codec : "");
+    m->rm.playHls = hls;
+    m->rm.playSeq++;
+    m->rm.streamSuccessSent = false;
+    m->rm.streamFailureSent = false;
     m->rm.listenOpen = true;
     m->rm.heard = false;
     m->rm.listenAccumMs = m->rm.listenFlushedMs = 0;
-    m->rm.lastListenMs = millis();
+    const uint32_t now = millis();
+    m->rm.lastListenMs = now;
+    m->rm.ttfsActive = true;
+    m->rm.ttfsStartMs = now;
+    m->rm.ttfsHls = hls;
+    snprintf(m->rm.ttfsCodec, sizeof m->rm.ttfsCodec, "%s", codec ? codec : "");
     uint8_t u[16];
     if (uuid && rmParseUuid(uuid, u)) rmHistoryNote(u, 0, 1, 0, unixNow());
 }
 
-void rmClearPlay(void) {
-    flushListen(1);
+void rmOnTuneUrl(const char *url) {
     Machine *m = &g_machine;
-    m->rm.playUuid[0] = m->rm.playName[0] = m->rm.playLang[0] = m->rm.playCc[0] = m->rm.playCodec[0] = 0;
+    const bool hls = isHlsUrl(url);
+    const uint32_t now = millis();
+    // If rmOnPlayStart just initiated TTFS for this tune, keep its metadata and just OR in URL-based HLS detection.
+    if (m->rm.ttfsActive && m->rm.listenOpen && !m->rm.heard && (now - m->rm.ttfsStartMs) < 50) {
+        if (hls) { m->rm.ttfsHls = true; m->rm.playHls = true; }
+        return;
+    }
+    finishTtfs("superseded");
+    m->rm.playSeq++;
+    m->rm.streamSuccessSent = false;
+    m->rm.streamFailureSent = false;
+    m->rm.ttfsActive = true;
+    m->rm.ttfsStartMs = now;
+    m->rm.ttfsHls = hls;
+    m->rm.ttfsCodec[0] = 0;
 }
 
-void rmOnStop(void) { flushListen(1); }
+void rmOnSound(void) {
+    Machine *m = &g_machine;
+    const uint32_t now = millis();
+    if (m->rm.listenOpen) {
+        if (!m->rm.heard) m->rm.heard = true;
+        m->rm.lastListenMs = now;
+    }
+    if (m->rm.ttfsActive) {
+        if (!m->rm.ttfsCodec[0] && m->audio.codec[0])
+            snprintf(m->rm.ttfsCodec, sizeof m->rm.ttfsCodec, "%s", m->audio.codec);
+        finishTtfs("sound");
+    }
+    if (m->rm.playUuid[0] && !m->rm.streamSuccessSent) {
+        m->rm.streamSuccessSent = true;
+        sentryStreamEvent(true, m->rm.playUuid, "sound");
+    }
+}
+
+void rmOnStreamError(const char *reason) {
+    Machine *m = &g_machine;
+    flushListen(1);
+    finishTtfs("error");
+    if (m->rm.playUuid[0] && !m->rm.streamFailureSent) {
+        m->rm.streamFailureSent = true;
+        sentryStreamEvent(false, m->rm.playUuid, (reason && reason[0]) ? reason : "failed");
+    }
+}
+
+void rmOnFocusChange(bool fg) {
+    Machine *m = &g_machine;
+    if (fg == m->rm.playFg) return;
+    if (m->rm.listenOpen && m->rm.heard && m->audio.sound) flushListen(0);
+    m->rm.playFg = fg;
+}
+
+void rmClearPlay(void) {
+    flushListen(1);
+    finishTtfs("superseded");
+    Machine *m = &g_machine;
+    m->rm.playUuid[0] = m->rm.playName[0] = m->rm.playLang[0] = m->rm.playCc[0] = m->rm.playCodec[0] = 0;
+    m->rm.playHls = false;
+}
+
+void rmOnStop(void) {
+    flushListen(1);
+    finishTtfs("superseded");
+}
 
 void rmHistorySaveNow(void) {
     if (!rmHistoryDirty()) return;
@@ -133,9 +222,17 @@ void rmHistorySaveNow(void) {
 
 void rmTick(void) {
     Machine *m = &g_machine;
-    if (m->rm.listenOpen && m->rm.heard && m->audio.sound && millis() - m->rm.lastListenMs >= 30000) flushListen(0);
+    const uint32_t now = millis();
+    if (m->rm.listenOpen && m->rm.heard) {
+        if (m->audio.sound && m->rm.lastListenMs) {
+            const uint32_t dt = now - m->rm.lastListenMs;
+            if (dt < 120000) m->rm.listenAccumMs += dt;
+        }
+        m->rm.lastListenMs = now;
+        if (m->rm.listenAccumMs - m->rm.listenFlushedMs >= 30000) flushListen(0);
+    }
     static uint32_t lastSave;   // pacing only
-    if (rmHistoryDirty() && millis() - lastSave > 60000) { lastSave = millis(); rmHistorySaveNow(); }
+    if (rmHistoryDirty() && now - lastSave > 60000) { lastSave = now; rmHistorySaveNow(); }
 }
 
 // ---- lists ----
@@ -236,7 +333,7 @@ static bool playRecRaw(uint32_t rec) {
     if (!sdbStationAt(rec, &s) || !sdbLoadUrl(&s)) return false;
     g_machine.currentStation = -1;
     g_machine.play.source = PLAYSRC_RMAP;
-    rmOnPlayStart(s.uuid, s.name, s.lang, s.cc, s.codec);
+    rmOnPlayStart(s.uuid, s.name, s.lang, s.cc, s.codec, s.hls);
     tuneUrl(s.url);
     return true;
 }

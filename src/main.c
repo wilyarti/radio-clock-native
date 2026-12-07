@@ -72,10 +72,11 @@ static void layout(void) {
 }
 
 static void usage(const char *argv0) {
-    printf("usage: %s [--data DIR] [--scale 1-4] [--fullscreen] [--no-audio] [--no-resume]\n"
+    printf("usage: %s [--data DIR] [--scale 1-4] [--fullscreen] [--no-audio] [--no-resume] [--test]\n"
            "  --data DIR    data set: DIR/radiomap/*.bin and DIR/radiodb/{search,urls}.bin (remembered in config.ini)\n"
-           "  --no-audio    decode with mpv but output to a null sink (no sound device)\n"
+           "  --no-audio    decode with mpv but output to a null sink (no sound device; implies --test)\n"
            "  --no-resume   do not resume the last stream on start\n"
+           "  --test        tag Sentry telemetry with test=1 so it is excluded from public trending stats\n"
            "  --scale N     fixed window of 800N x 480N pixels, N = 1..4 (remembered; default: the display's DPI scale)\n"
            "  --fullscreen  full screen, canvas centred at the largest whole-number scale that fits (F11 toggles)\n"
            "Config: $XDG_CONFIG_HOME/radioclock/config.ini (default ~/.config/radioclock). Type 'help' on stdin for commands.\n",
@@ -115,6 +116,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) snprintf(m->dataDir, sizeof m->dataDir, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--no-audio")) m->noAudio = true;
         else if (!strcmp(argv[i], "--no-resume")) resume = false;
+        else if (!strcmp(argv[i], "--test")) m->sentry.testMode = true;
         else if (!strcmp(argv[i], "--fullscreen")) full = true;
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
             argScale = atoi(argv[++i]);
@@ -189,6 +191,7 @@ int main(int argc, char **argv) {
     rmBegin();
     if (!audioInit(m->noAudio)) fprintf(stderr, "[audio] mpv unavailable: playback disabled\n");
     netBegin();
+    sentryBegin();
     consoleBegin();
     printf("radioclock " GIT_REV ": type 'help' for commands\n");
     if (resume && !m->audio.stopped && (m->audio.stream[0] || m->currentStation >= 0)) startRadio();
@@ -211,10 +214,12 @@ int main(int argc, char **argv) {
             layout();
         }
         if (IsWindowResized()) layout();
+        rmOnFocusChange(IsWindowFocused() && !IsWindowHidden() && !IsWindowMinimized());
 
         consolePoll();
         audioPoll();
         netPoll();
+        sentryPoll();
         uiInput();
         uiTick();
         rmTick();
@@ -264,8 +269,10 @@ int main(int argc, char **argv) {
         if (m->ui.redraw) wait = 0;
         sleepMs(wait);
     }
+    rmOnStop();
     if (m->dirty) configSave();
     rmHistorySaveNow();
+    sentryShutdown();
     audioShutdown();
     gfxUnloadFonts();
     if (sRt.id) UnloadRenderTexture(sRt);

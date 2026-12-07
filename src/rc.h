@@ -46,7 +46,7 @@ typedef struct {
 
     // ---- saved stations (the 32 STATIONS slots) ----
     char stationUrl[kMaxStations][kUrlMax];
-    char stationName[kMaxStations][64];
+    char stationName[kMaxStations][128];
     char defaultUrl[kMaxStations][kUrlMax];
     int currentStation;         // slot playing, -1 = not a slot
 
@@ -130,9 +130,17 @@ typedef struct {
         uint8_t selUuid[16];
         int selStar, selGeo;
         // now playing (Radio Map identity)
-        char playUuid[40], playName[64], playLang[24], playCc[4], playCodec[16];
+        char playUuid[40], playName[128], playLang[24], playCc[4], playCodec[16];
+        bool playHls, playFg;
         bool listenOpen, heard;
         uint32_t listenAccumMs, listenFlushedMs, lastListenMs;
+        // TTFS + stream-health telemetry state (mirrors Radio-browser app.js)
+        bool ttfsActive;
+        uint32_t ttfsStartMs;
+        bool ttfsHls;
+        char ttfsCodec[16];
+        uint32_t playSeq;
+        bool streamSuccessSent, streamFailureSent;
         // trending / flagged
         RmTrending trending;
         bool trendingOk;
@@ -165,6 +173,17 @@ typedef struct {
         uint32_t lastMs;
         float fps;
     } vis;
+
+    // ---- Sentry telemetry ----
+    struct {
+        bool enabled;           // user toggle (default true when DSN configured)
+        bool configured;        // true when a valid DSN was parsed
+        bool testMode;          // tags metrics/events with test=1 (--no-audio / --test / RADIOCLOCK_TEST=1)
+        uint32_t sent;
+        uint32_t failed;
+        uint32_t queued;
+        char lastErr[96];
+    } sentry;
 
     // ---- stats ----
     struct {
@@ -307,7 +326,7 @@ const char *audioOutputName(void);
 // ---- sdb.c: search.bin + urls.bin (C port of src/radiodb_bin.cpp) ----
 typedef struct {
     char uuid[40];
-    char name[56];
+    char name[128];
     char url[kUrlMax];
     char country[48];
     char cc[4];
@@ -341,7 +360,11 @@ bool rmStartMix(const uint8_t uuid[16]);
 int  rmSimilar(const uint8_t uuid[16], int32_t *starOut, int maxn);
 int  rmForYou(int32_t *starOut, int maxn);
 int  rmSuggest(int32_t *starOut, int maxn, int *seedsOut);
-void rmOnPlayStart(const char *uuid, const char *name, const char *lang, const char *cc, const char *codec);
+void rmOnPlayStart(const char *uuid, const char *name, const char *lang, const char *cc, const char *codec, bool hls);
+void rmOnTuneUrl(const char *url);
+void rmOnSound(void);
+void rmOnStreamError(const char *reason);
+void rmOnFocusChange(bool fg);
 void rmClearPlay(void);
 void rmOnStop(void);
 int  rmFlaggedUuid(const char *uuid);
@@ -383,6 +406,17 @@ void netBegin(void);
 void netRefresh(void);
 void netPoll(void);
 const char (*netFlagged(void))[40];
+
+// ---- sentry.c ----
+void sentryBegin(void);
+void sentryShutdown(void);
+void sentryPoll(void);
+void sentrySetEnabled(bool on);
+void sentryMetricListen(const char *uuid, const char *name, const char *lang, const char *cc,
+                        const char *codec, bool fg, double secs);
+void sentryMetricTtfs(const char *outcome, bool hls, const char *codec, double ms);
+void sentryStreamEvent(bool success, const char *uuid, const char *reason);
+void sentrySendTest(void);
 
 // ---- console.c ----
 void consoleBegin(void);

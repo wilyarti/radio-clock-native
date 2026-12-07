@@ -43,9 +43,11 @@ MPV_CFLAGS  := $(shell $(PKG) --cflags mpv)
 MPV_LIBS    := $(shell $(PKG) --libs mpv)
 CURL_CFLAGS := $(shell $(PKG) --cflags libcurl)
 CURL_LIBS   := $(shell $(PKG) --libs libcurl)
+FT_CFLAGS   := $(shell $(PKG) --cflags freetype2 fontconfig)
+FT_LIBS     := $(shell $(PKG) --libs freetype2 fontconfig)
 
 SRC := src/main.c src/gfx.c src/ui.c src/map.c src/vis.c src/audio.c src/sdb.c src/rm.c src/config.c \
-       src/console.c src/net.c
+       src/console.c src/net.c src/sentry.c
 FWSRC := $(FW)/rm_data.c $(FW)/rm_parse.c $(FW)/rm_history.c
 OBJ := $(patsubst src/%.c,obj/%.o,$(SRC)) $(patsubst $(FW)/%.c,obj/fw_%.o,$(FWSRC))
 
@@ -54,10 +56,10 @@ GIT_REV := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 all: radioclock
 
 radioclock: $(RL_DEP) $(OBJ)
-	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(RL_LIBS) $(MPV_LIBS) $(CURL_LIBS) -lm -lpthread
+	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(RL_LIBS) $(MPV_LIBS) $(CURL_LIBS) $(FT_LIBS) -lm -lpthread
 
 obj/%.o: src/%.c src/rc.h src/icon_png.h $(RL_DEP) | obj
-	$(CC) $(CFLAGS) $(RL_CFLAGS) $(MPV_CFLAGS) $(CURL_CFLAGS) -DGIT_REV=\"$(GIT_REV)\" -c $< -o $@
+	$(CC) $(CFLAGS) $(RL_CFLAGS) $(MPV_CFLAGS) $(CURL_CFLAGS) $(FT_CFLAGS) -DGIT_REV=\"$(GIT_REV)\" -c $< -o $@
 
 obj/fw_%.o: $(FW)/%.c | obj
 	$(CC) $(CFLAGS) -c $< -o $@

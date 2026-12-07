@@ -229,6 +229,24 @@ static void cStats(const char *a, char *o, size_t n) {
     const Machine *m = &g_machine;
     say(o, n, "ui %.1f fps  process CPU %.1f%%  frame interval %d ms\n", (double) m->stats.fps, m->stats.cpuPct, uiFrameIntervalMs());
 }
+static void cSentry(const char *a, char *o, size_t n) {
+    const Machine *m = &g_machine;
+    if (a && !strcasecmp(a, "on")) sentrySetEnabled(true);
+    else if (a && !strcasecmp(a, "off")) sentrySetEnabled(false);
+    else if (a && !strcasecmp(a, "test")) {
+        if (!m->sentry.configured) { say(o, n, "sentry: unconfigured (no DSN)\n"); return; }
+        sentrySendTest();
+        say(o, n, "sentry: queued test listen_s + stream_success (tagged test=1)\n");
+        return;
+    } else if (a && *a) {
+        say(o, n, "usage: sentry [on|off|test]\n");
+        return;
+    }
+    say(o, n, "sentry: %s  enabled=%s%s  sent=%u  failed=%u  queued=%u%s%s\n",
+        m->sentry.configured ? "configured" : "no-dsn", m->sentry.enabled ? "on" : "off",
+        m->sentry.testMode ? "  testMode=1" : "", (unsigned) m->sentry.sent, (unsigned) m->sentry.failed,
+        (unsigned) m->sentry.queued, m->sentry.lastErr[0] ? "  err=" : "", m->sentry.lastErr);
+}
 static void cQuit(const char *a, char *o, size_t n) { g_machine.quit = true; say(o, n, "Bye\n"); }
 
 static const Cmd kCmds[] = {
@@ -264,6 +282,7 @@ static const Cmd kCmds[] = {
     {"vis", "[spectrum|ring|ringpal [lock|auto|0-3]|timeout N|stats]", "Visualiser style (FFT bars / RING), RING palette, hide timeout; or switch to the visualiser", cVis},
     {"screenshot", "[file.png]", "Save the 800x480 canvas (at window scale) as PNG", cScreen},
     {"stats", "", "Frame rate and CPU use", cStats},
+    {"sentry", "[on|off|test]", "Sentry telemetry status, toggle, or send a test event (test=1)", cSentry},
     {"quit", "", "Save and exit", cQuit},
 };
 

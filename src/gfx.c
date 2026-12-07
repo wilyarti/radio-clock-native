@@ -3,19 +3,53 @@
 // coordinates below are exactly the firmware's (src/ui_p4.cpp, src/ui_p4_home.inl).
 #include "rc.h"
 #include "rlgl.h"
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <fontconfig/fontconfig.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 
-// ---- fonts (library handles: exempt from g_machine) ----
+// ---- fonts: FreeType2 + Fontconfig dynamic GPU glyph atlas (library handles: exempt from g_machine) ----
+#define kMaxFaces 64
+#define kMaxPages 16
+#define kGlyphPad 1
+
 typedef struct {
-    Font font;
-    float size;       // logical pixel size passed to DrawTextEx
-    float ascent;     // logical px from the top of the line box to the baseline
-    bool loaded;
+    char path[400];
+    long index;
+    FT_Face face;
+} LoadedFace;
+
+typedef struct {
+    uint32_t cp;         // 0 = empty hash slot
+    uint16_t ax, ay, w, h;
+    int16_t bearX, bearY;
+    int16_t advance;     // device px
+    uint8_t page;
+    uint8_t missing;     // 1 = no installed font has this codepoint
+} CachedGlyph;
+
+typedef struct {
+    int bold;
+    int px;              // FreeType pixel height (device px)
+    int pageSz;          // atlas texture side (512 or 1024)
+    Texture2D pages[kMaxPages];
+    int nPages;
+    int curX, curY, rowH;
+    CachedGlyph *tab;
+    uint32_t cap, count;
+    bool ready;
 } UiFont;
+
+static FT_Library sFt;
+static FcConfig *sFc;
+static LoadedFace sFaces[kMaxFaces];
+static int sFaceN;
+static int sWeightFaces[2][kMaxFaces];   // face indices per weight (0=regular, 1=bold), primary first
+static int sWeightFaceN[2];
 static UiFont sFont[F_COUNT];
 static char sFontInfo[600];
 static float sGfxScale = 1.f;   // device px per logical px (integer in practice, see main.c layout)
@@ -39,18 +73,35 @@ static bool fileExists(const char *p) {
     return true;
 }
 
-static bool fcMatch(const char *pattern, char *out, size_t n) {
-    char cmd[160];
-    snprintf(cmd, sizeof cmd, "fc-match -f '%%{file}' '%s' 2>/dev/null", pattern);
-    FILE *p = popen(cmd, "r");
-    if (!p) return false;
-    size_t got = fread(out, 1, n - 1, p);
-    pclose(p);
-    out[got] = 0;
-    return got > 0 && fileExists(out);
+static bool fcMatchFamily(const char *family, int bold, char *out, size_t n, long *idxOut) {
+    if (!sFc) return false;
+    FcPattern *pat = FcPatternCreate();
+    if (!pat) return false;
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *) family);
+    FcPatternAddInteger(pat, FC_WEIGHT, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    FcConfigSubstitute(sFc, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res;
+    FcPattern *m = FcFontMatch(sFc, pat, &res);
+    bool ok = false;
+    if (m) {
+        FcChar8 *file = NULL;
+        int idx = 0;
+        if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file && fileExists((const char *) file)) {
+            snprintf(out, n, "%s", (const char *) file);
+            if (FcPatternGetInteger(m, FC_INDEX, 0, &idx) != FcResultMatch) idx = 0;
+            if (idxOut) *idxOut = idx;
+            ok = true;
+        }
+        FcPatternDestroy(m);
+    }
+    FcPatternDestroy(pat);
+    return ok;
 }
 
-static void findFont(int bold, char *out, size_t n) {
+static void findFont(int bold, char *out, size_t n, long *idxOut) {
+    if (idxOut) *idxOut = 0;
     const char *env = getenv(bold ? "RADIOCLOCK_FONT_BOLD" : "RADIOCLOCK_FONT");
     if (env && fileExists(env)) { snprintf(out, n, "%s", env); return; }
     static const char *const kReg[] = {
@@ -73,86 +124,352 @@ static void findFont(int bold, char *out, size_t n) {
         "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf", NULL};
     const char *const *list = bold ? kBold : kReg;
     for (int i = 0; list[i]; i++) if (fileExists(list[i])) { snprintf(out, n, "%s", list[i]); return; }
-    if (fcMatch(bold ? "FreeSans:bold" : "FreeSans", out, n)) return;
+    if (fcMatchFamily("FreeSans", bold, out, n, idxOut)) return;
+    if (fcMatchFamily("sans-serif", bold, out, n, idxOut)) return;
     out[0] = 0;
 }
 
-static int *codepointList(int *count) {
-    static int cps[95 + 224 + 96 + 112 + 8];
-    int n = 0;
-    for (int c = 32; c <= 126; c++) cps[n++] = c;      // printable ASCII first (no controls, no DEL)
-    for (int c = 160; c <= 383; c++) cps[n++] = c;     // Latin-1 + Latin Extended-A
-    for (int c = 1024; c <= 1119; c++) cps[n++] = c;   // Cyrillic
-    for (int c = 0x2000; c <= 0x206F; c++) cps[n++] = c;   // General Punctuation (dashes, quotes, bullet, ellipsis)
-    static const int extra[] = {0x20AC, 0x2122, 0x2190, 0x2192, 0x25B6, 0x2665, 0x266A, 0x266B};   // euro, tm, arrows, play, heart, notes
-    for (size_t k = 0; k < sizeof extra / sizeof extra[0]; k++) cps[n++] = extra[k];
-    *count = n;
-    return cps;
+static int openFace(const char *path, long index, int bold) {
+    if (!sFt || !path || !path[0]) return -1;
+    int fi = -1;
+    for (int i = 0; i < sFaceN; i++) {
+        if (sFaces[i].index == index && strcmp(sFaces[i].path, path) == 0) { fi = i; break; }
+    }
+    if (fi < 0) {
+        if (sFaceN >= kMaxFaces) return -1;
+        FT_Face face = NULL;
+        if (FT_New_Face(sFt, path, index, &face) != 0 || !face) return -1;
+        FT_Select_Charmap(face, FT_ENCODING_UNICODE);
+        fi = sFaceN++;
+        snprintf(sFaces[fi].path, sizeof sFaces[fi].path, "%s", path);
+        sFaces[fi].index = index;
+        sFaces[fi].face = face;
+    }
+    const int w = bold ? 1 : 0;
+    for (int i = 0; i < sWeightFaceN[w]; i++) if (sWeightFaces[w][i] == fi) return fi;
+    if (sWeightFaceN[w] < kMaxFaces) sWeightFaces[w][sWeightFaceN[w]++] = fi;
+    return fi;
+}
+
+static FT_Face queryFallbackFace(int bold, uint32_t cp, FT_UInt *gidOut) {
+    if (!sFc) return NULL;
+    static const char *const kFams[2] = {"FreeSans", "sans-serif"};
+    for (int pass = 0; pass < 3; pass++) {
+        FcPattern *pat = FcPatternCreate();
+        if (!pat) return NULL;
+        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *) kFams[pass == 0 ? 0 : 1]);
+        FcPatternAddInteger(pat, FC_WEIGHT, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
+        if (pass < 2) FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+        FcCharSet *cs = FcCharSetCreate();
+        FcCharSetAddChar(cs, cp);
+        FcPatternAddCharSet(pat, FC_CHARSET, cs);
+        FcCharSetDestroy(cs);
+        FcConfigSubstitute(sFc, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+        FcResult res;
+        FcPattern *m = FcFontMatch(sFc, pat, &res);
+        FT_Face found = NULL;
+        if (m) {
+            FcChar8 *file = NULL;
+            int idx = 0;
+            if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file) {
+                if (FcPatternGetInteger(m, FC_INDEX, 0, &idx) != FcResultMatch) idx = 0;
+                const int fi = openFace((const char *) file, idx, bold);
+                if (fi >= 0) {
+                    const FT_UInt gid = FT_Get_Char_Index(sFaces[fi].face, cp);
+                    if (gid != 0) {
+                        *gidOut = gid;
+                        found = sFaces[fi].face;
+                    }
+                }
+            }
+            FcPatternDestroy(m);
+        }
+        FcPatternDestroy(pat);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static FT_Face findFaceForCp(int bold, uint32_t cp, FT_UInt *gidOut) {
+    const int w = bold ? 1 : 0;
+    for (int i = 0; i < sWeightFaceN[w]; i++) {
+        FT_Face f = sFaces[sWeightFaces[w][i]].face;
+        const FT_UInt gid = FT_Get_Char_Index(f, cp);
+        if (gid != 0) { *gidOut = gid; return f; }
+    }
+    FT_Face fb = queryFallbackFace(w, cp, gidOut);
+    if (fb) return fb;
+    // Also check faces loaded for the other weight before giving up.
+    const int ow = 1 - w;
+    for (int i = 0; i < sWeightFaceN[ow]; i++) {
+        FT_Face f = sFaces[sWeightFaces[ow][i]].face;
+        const FT_UInt gid = FT_Get_Char_Index(f, cp);
+        if (gid != 0) { *gidOut = gid; return f; }
+    }
+    return NULL;
+}
+
+static bool setFacePx(FT_Face face, int px) {
+    if (FT_IS_SCALABLE(face)) return FT_Set_Pixel_Sizes(face, 0, (FT_UInt) px) == 0;
+    if (face->num_fixed_sizes > 0) {
+        int best = 0, bestDiff = 100000;
+        for (int i = 0; i < face->num_fixed_sizes; i++) {
+            const int d = abs(face->available_sizes[i].height - px);
+            if (d < bestDiff) { bestDiff = d; best = i; }
+        }
+        return FT_Select_Size(face, best) == 0;
+    }
+    return false;
+}
+
+static uint32_t cpHash(uint32_t cp) {
+    cp ^= cp >> 16;
+    cp *= 0x7feb352du;
+    cp ^= cp >> 15;
+    cp *= 0x846ca68bu;
+    cp ^= cp >> 16;
+    return cp;
+}
+
+static void fontGrowTable(UiFont *u) {
+    const uint32_t newCap = u->cap ? u->cap * 2 : 256;
+    CachedGlyph *nt = calloc(newCap, sizeof(CachedGlyph));
+    if (!nt) return;
+    const uint32_t mask = newCap - 1;
+    for (uint32_t i = 0; i < u->cap; i++) {
+        if (!u->tab[i].cp) continue;
+        uint32_t s = cpHash(u->tab[i].cp) & mask;
+        while (nt[s].cp) s = (s + 1) & mask;
+        nt[s] = u->tab[i];
+    }
+    free(u->tab);
+    u->tab = nt;
+    u->cap = newCap;
+}
+
+static CachedGlyph *fontLookup(UiFont *u, uint32_t cp) {
+    if (!u->tab) return NULL;
+    const uint32_t mask = u->cap - 1;
+    uint32_t s = cpHash(cp) & mask;
+    for (;;) {
+        if (u->tab[s].cp == cp) return &u->tab[s];
+        if (!u->tab[s].cp) return NULL;
+        s = (s + 1) & mask;
+    }
+}
+
+static CachedGlyph *fontInsert(UiFont *u, const CachedGlyph *g) {
+    if (!u->tab || (u->count + 1) * 10 >= u->cap * 7) fontGrowTable(u);
+    if (!u->tab) return NULL;
+    const uint32_t mask = u->cap - 1;
+    uint32_t s = cpHash(g->cp) & mask;
+    while (u->tab[s].cp && u->tab[s].cp != g->cp) s = (s + 1) & mask;
+    if (!u->tab[s].cp) u->count++;
+    u->tab[s] = *g;
+    return &u->tab[s];
+}
+
+static bool fontAddPage(UiFont *u) {
+    if (u->nPages >= kMaxPages) return false;
+    Image blank = GenImageColor(u->pageSz, u->pageSz, (Color){0, 0, 0, 0});
+    Texture2D tex = LoadTextureFromImage(blank);
+    UnloadImage(blank);
+    if (!tex.id) return false;
+    const char *ff = getenv("RADIOCLOCK_FONT_FILTER");
+    SetTextureFilter(tex, ff && !strcmp(ff, "bilinear") ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
+    u->pages[u->nPages++] = tex;
+    u->curX = kGlyphPad;
+    u->curY = kGlyphPad;
+    u->rowH = 0;
+    return true;
+}
+
+static bool fontAllocRect(UiFont *u, int w, int h, uint8_t *pageOut, uint16_t *xOut, uint16_t *yOut) {
+    if (w + kGlyphPad * 2 > u->pageSz || h + kGlyphPad * 2 > u->pageSz) return false;
+    if (u->nPages == 0 && !fontAddPage(u)) return false;
+    if (u->curX + w + kGlyphPad > u->pageSz) {
+        u->curX = kGlyphPad;
+        u->curY += u->rowH + kGlyphPad;
+        u->rowH = 0;
+    }
+    if (u->curY + h + kGlyphPad > u->pageSz) {
+        if (!fontAddPage(u)) return false;
+    }
+    *pageOut = (uint8_t) (u->nPages - 1);
+    *xOut = (uint16_t) u->curX;
+    *yOut = (uint16_t) u->curY;
+    u->curX += w + kGlyphPad;
+    if (h > u->rowH) u->rowH = h;
+    return true;
+}
+
+static const CachedGlyph *fontGlyph(UiFont *u, uint32_t cp) {
+    if (!cp) return NULL;
+    CachedGlyph *hit = fontLookup(u, cp);
+    if (hit) return hit;
+
+    CachedGlyph g = {0};
+    g.cp = cp;
+    if (cp < 32 || cp == 0x7F) return fontInsert(u, &g);
+
+    FT_UInt gid = 0;
+    FT_Face face = findFaceForCp(u->bold, cp, &gid);
+    if (!face || !setFacePx(face, u->px) || FT_Load_Glyph(face, gid, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) != 0) {
+        g.missing = 1;
+        return fontInsert(u, &g);
+    }
+
+    const FT_GlyphSlot slot = face->glyph;
+    const FT_Bitmap *bm = &slot->bitmap;
+    const int bw = (int) bm->width, bh = (int) bm->rows;
+    g.bearX = (int16_t) slot->bitmap_left;
+    g.bearY = (int16_t) slot->bitmap_top;
+    g.advance = (int16_t) ((slot->advance.x + 32) >> 6);
+    if (bw > 0 && bh > 0 && bm->buffer) {
+        uint8_t page = 0;
+        uint16_t ax = 0, ay = 0;
+        if (fontAllocRect(u, bw, bh, &page, &ax, &ay)) {
+            uint8_t *rgba = malloc((size_t) bw * (size_t) bh * 4);
+            if (rgba) {
+                const int pitch = bm->pitch;
+                for (int y = 0; y < bh; y++) {
+                    const uint8_t *row = pitch >= 0 ? bm->buffer + (size_t) y * (size_t) pitch
+                                                    : bm->buffer + (size_t) (bh - 1 - y) * (size_t) (-pitch);
+                    uint8_t *dst = rgba + (size_t) y * (size_t) bw * 4;
+                    if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
+                        for (int x = 0; x < bw; x++) {
+                            dst[4 * x + 0] = 255;
+                            dst[4 * x + 1] = 255;
+                            dst[4 * x + 2] = 255;
+                            dst[4 * x + 3] = row[x];
+                        }
+                    } else if (bm->pixel_mode == FT_PIXEL_MODE_MONO) {
+                        for (int x = 0; x < bw; x++) {
+                            const uint8_t on = (row[x >> 3] & (0x80u >> (x & 7))) ? 255 : 0;
+                            dst[4 * x + 0] = 255;
+                            dst[4 * x + 1] = 255;
+                            dst[4 * x + 2] = 255;
+                            dst[4 * x + 3] = on;
+                        }
+                    } else if (bm->pixel_mode == FT_PIXEL_MODE_BGRA) {
+                        for (int x = 0; x < bw; x++) {
+                            dst[4 * x + 0] = 255;
+                            dst[4 * x + 1] = 255;
+                            dst[4 * x + 2] = 255;
+                            dst[4 * x + 3] = row[4 * x + 3];
+                        }
+                    } else {
+                        memset(dst, 0, (size_t) bw * 4);
+                    }
+                }
+                UpdateTextureRec(u->pages[page], (Rectangle){(float) ax, (float) ay, (float) bw, (float) bh}, rgba);
+                free(rgba);
+                g.ax = ax;
+                g.ay = ay;
+                g.w = (uint16_t) bw;
+                g.h = (uint16_t) bh;
+                g.page = page;
+            }
+        }
+    }
+    return fontInsert(u, &g);
+}
+
+static const CachedGlyph *fontGlyphResolved(UiFont *u, uint32_t cp) {
+    const CachedGlyph *g = fontGlyph(u, cp);
+    if (g && !g->missing) return g;
+    if (cp != 0xFFFD) {
+        const CachedGlyph *rep = fontGlyph(u, 0xFFFD);
+        if (rep && !rep->missing) return rep;
+    }
+    if (cp != '?') {
+        const CachedGlyph *q = fontGlyph(u, '?');
+        if (q && !q->missing) return q;
+    }
+    return g;
+}
+
+static uint32_t nextUtf8(const char **pp) {
+    const unsigned char *p = (const unsigned char *) *pp;
+    const unsigned char c = *p;
+    if (!c) return 0;
+    if (c < 0x80) { *pp = (const char *) (p + 1); return c; }
+    if ((c & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+        const uint32_t cp = ((uint32_t) (c & 0x1F) << 6) | (p[1] & 0x3F);
+        *pp = (const char *) (p + 2);
+        return cp >= 0x80 ? cp : 0xFFFD;
+    }
+    if ((c & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        const uint32_t cp = ((uint32_t) (c & 0x0F) << 12) | ((uint32_t) (p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+        *pp = (const char *) (p + 3);
+        return cp >= 0x800 ? cp : 0xFFFD;
+    }
+    if ((c & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+        const uint32_t cp = ((uint32_t) (c & 0x07) << 18) | ((uint32_t) (p[1] & 0x3F) << 12) |
+                            ((uint32_t) (p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+        *pp = (const char *) (p + 4);
+        return (cp >= 0x10000 && cp <= 0x10FFFF) ? cp : 0xFFFD;
+    }
+    *pp = (const char *) (p + 1);
+    return 0xFFFD;
 }
 
 void gfxUnloadFonts(void) {
     for (int i = 0; i < F_COUNT; i++) {
-        if (sFont[i].loaded) UnloadFont(sFont[i].font);
-        sFont[i].loaded = false;
+        UiFont *u = &sFont[i];
+        for (int p = 0; p < u->nPages; p++) if (u->pages[p].id) UnloadTexture(u->pages[p]);
+        free(u->tab);
+        memset(u, 0, sizeof *u);
     }
+    for (int i = 0; i < sFaceN; i++) if (sFaces[i].face) FT_Done_Face(sFaces[i].face);
+    sFaceN = 0;
+    sWeightFaceN[0] = sWeightFaceN[1] = 0;
+    if (sFt) { FT_Done_FreeType(sFt); sFt = NULL; }
+    if (sFc) { FcConfigDestroy(sFc); sFc = NULL; }
 }
 
 void gfxLoadFonts(float scale) {
     gfxUnloadFonts();
     sGfxScale = scale;
+    if (FT_Init_FreeType(&sFt) != 0) sFt = NULL;
+    sFc = FcInitLoadConfigAndFonts();
+
     char reg[400], bold[400];
-    findFont(0, reg, sizeof reg);
-    findFont(1, bold, sizeof bold);
-    snprintf(sFontInfo, sizeof sFontInfo, "%s | %s", reg[0] ? reg : "raylib default", bold[0] ? bold : "raylib default");
-    int ncp = 0;
-    int *cps = codepointList(&ncp);
+    long regIdx = 0, boldIdx = 0;
+    findFont(0, reg, sizeof reg, &regIdx);
+    findFont(1, bold, sizeof bold, &boldIdx);
+    const int fiReg = openFace(reg, regIdx, 0);
+    const int fiBold = openFace(bold, boldIdx, 1);
+    snprintf(sFontInfo, sizeof sFontInfo, "%s | %s (+fontconfig)",
+             reg[0] ? reg : "raylib default", bold[0] ? bold : "raylib default");
+
+    // Probe cap height ('H') at 100 px for regular and bold so every font size matches the firmware's cap height.
+    float capPer100[2] = {72.f, 72.f};
+    const int prim[2] = {fiReg, fiBold};
+    for (int w = 0; w < 2; w++) {
+        if (prim[w] < 0) continue;
+        FT_Face f = sFaces[prim[w]].face;
+        const FT_UInt gid = FT_Get_Char_Index(f, 'H');
+        if (gid && setFacePx(f, 100) && FT_Load_Glyph(f, gid, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) == 0 &&
+            f->glyph->bitmap.rows > 20) {
+            capPer100[w] = (float) f->glyph->bitmap.rows;
+        }
+    }
+
     for (int i = 0; i < F_COUNT; i++) {
-        const char *path = kFontSpec[i].bold ? bold : reg;
         UiFont *u = &sFont[i];
-        if (!path[0]) {
-            u->font = GetFontDefault();
-            u->size = kFontSpec[i].cap * 10.f / 7.f;
-            u->ascent = u->size * 0.8f;
-            u->loaded = false;
-            continue;
-        }
-        // Measure the cap height at a probe size, then load at the size that gives the firmware's cap height.
-        int H_cp = 'H';
-        // (glyph bitmap only: a one-glyph LoadFontEx atlas overflows in raylib 5.5's GenImageFontAtlas)
-        float capPer100 = 72.f;
-        int fsz = 0;
-        unsigned char *fd = LoadFileData(path, &fsz);
-        if (fd) {
-            GlyphInfo *gi1 = LoadFontData(fd, fsz, 100, &H_cp, 1, FONT_DEFAULT);
-            if (gi1) {
-                if (gi1[0].image.height > 20) capPer100 = (float) gi1[0].image.height;
-                UnloadFontData(gi1, 1);
-            }
-            UnloadFileData(fd);
-        }
-        const float logical = kFontSpec[i].cap * 100.f / capPer100;
+        u->bold = kFontSpec[i].bold;
+        const float logical = kFontSpec[i].cap * 100.f / capPer100[u->bold ? 1 : 0];
         int px = (int) lroundf(logical * scale);
         if (px < 6) px = 6;
-        // (F_B48 only ever shows digits, but gets the ASCII range: raylib's atlas size estimate is too small for
-        //  a dozen huge glyphs and "Failed to package character" drops some of them)
-        u->font = LoadFontEx(path, px, cps, i == F_B48 ? 95 : ncp);
-        if (u->font.glyphCount <= 0) { u->font = GetFontDefault(); u->loaded = false; }
-        else {
-            u->loaded = true;
-            // glyph texels map 1:1 to device pixels (size = px/scale, zoom = scale, origins snapped), so POINT
-            // sampling copies the rasterised glyph exactly (RADIOCLOCK_FONT_FILTER=bilinear for comparison)
-            const char *ff = getenv("RADIOCLOCK_FONT_FILTER");
-            SetTextureFilter(u->font.texture, ff && !strcmp(ff, "bilinear") ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
+        u->px = px;
+        u->pageSz = px >= 40 ? 1024 : 512;
+        u->ready = (sFt != NULL && sFaceN > 0);
+        if (u->ready) {
+            // Warm printable ASCII so the first frame draws with zero cache misses.
+            for (uint32_t c = 32; c <= 126; c++) fontGlyph(u, c);
         }
-        u->size = (float) px / scale;
-        // baseline: 'H' sits on it; offsetY + glyph height is the baseline in font pixels
-        int gi = GetGlyphIndex(u->font, 'H');
-        float base = (float) (u->font.glyphs[gi].offsetY + u->font.recs[gi].height);
-        if (i == F_B48) {
-            gi = GetGlyphIndex(u->font, '0');
-            base = (float) (u->font.glyphs[gi].offsetY + u->font.recs[gi].height);
-        }
-        u->ascent = base * (u->size / (float) u->font.baseSize);
     }
 }
 
@@ -161,19 +478,49 @@ const char *gfxFontInfo(void) { return sFontInfo; }
 int textWidth(int f, const char *s) {
     if (!s || !s[0]) return 0;
     UiFont *u = &sFont[f];
-    return (int) ceilf(MeasureTextEx(u->font, s, u->size, 0).x);
+    if (!u->ready) {
+        const float sz = kFontSpec[f].cap * 10.f / 7.f;
+        return (int) ceilf(MeasureTextEx(GetFontDefault(), s, sz, 0).x);
+    }
+    int devPx = 0;
+    const char *p = s;
+    uint32_t cp;
+    while ((cp = nextUtf8(&p)) != 0) {
+        const CachedGlyph *g = fontGlyphResolved(u, cp);
+        if (g) devPx += g->advance;
+    }
+    return (int) ceilf((float) devPx / sGfxScale);
 }
 
 void txt(int f, const char *s, int x, int baseline, Color c, int align) {
     if (!s || !s[0]) return;
     UiFont *u = &sFont[f];
-    int w = textWidth(f, s);
+    const int w = textWidth(f, s);
     if (align == A_CENTER) x -= w / 2;
     else if (align == A_RIGHT) x -= w;
-    // snap the glyph origin to a whole device pixel, so every glyph quad lands on the pixel grid
-    const float ox = roundf((float) x * sGfxScale) / sGfxScale;
-    const float oy = roundf(((float) baseline - u->ascent) * sGfxScale) / sGfxScale;
-    DrawTextEx(u->font, s, (Vector2){ox, oy}, u->size, 0, c);
+    if (!u->ready) {
+        const float sz = kFontSpec[f].cap * 10.f / 7.f;
+        DrawTextEx(GetFontDefault(), s, (Vector2){(float) x, (float) baseline - sz * 0.8f}, sz, 0, c);
+        return;
+    }
+    // Snap the glyph origin and baseline to whole device pixels so every glyph quad lands on the pixel grid.
+    float penX = roundf((float) x * sGfxScale);
+    const float baseY = roundf((float) baseline * sGfxScale);
+    const char *p = s;
+    uint32_t cp;
+    while ((cp = nextUtf8(&p)) != 0) {
+        const CachedGlyph *g = fontGlyphResolved(u, cp);
+        if (!g) continue;
+        if (g->w > 0 && g->h > 0 && g->page < u->nPages) {
+            const Rectangle src = {(float) g->ax, (float) g->ay, (float) g->w, (float) g->h};
+            const Rectangle dst = {(penX + (float) g->bearX) / sGfxScale,
+                                   (baseY - (float) g->bearY) / sGfxScale,
+                                   (float) g->w / sGfxScale,
+                                   (float) g->h / sGfxScale};
+            DrawTexturePro(u->pages[g->page], src, dst, (Vector2){0, 0}, 0.f, c);
+        }
+        penX += (float) g->advance;
+    }
 }
 
 // UTF-8 aware truncation with "..." so it fits maxW.
@@ -207,6 +554,7 @@ void wrap2(int f, const char *s, int maxW, char *l1, char *l2, size_t n) {
         snprintf(tmp, sizeof tmp, "%.*s", cut, s);
         if (textWidth(f, tmp) <= maxW) break;
         cut--;
+        while (cut > 0 && ((unsigned char) s[cut] & 0xC0) == 0x80) cut--;
     }
     int sp = cut;
     while (sp > 0 && s[sp] != ' ') sp--;

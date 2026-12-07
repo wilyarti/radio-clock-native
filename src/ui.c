@@ -108,7 +108,7 @@ bool stationIsCustom(int slot) { return slot >= 0 && slot < kMaxStations && strc
 void stationSave(int slot, const char *url, const char *name) {
     if (slot < 0 || slot >= kMaxStations || !url) return;
     snprintf(g_machine.stationUrl[slot], kUrlMax, "%s", url);
-    snprintf(g_machine.stationName[slot], 64, "%s", name ? name : "");
+    snprintf(g_machine.stationName[slot], sizeof g_machine.stationName[slot], "%s", name ? name : "");
     configMarkDirty();
 }
 
@@ -140,6 +140,7 @@ void tuneUrl(const char *url) {
     if (url != m->audio.stream) snprintf(m->audio.stream, kUrlMax, "%s", url);
     m->audio.playing = true;
     m->audio.stopped = false;
+    rmOnTuneUrl(m->audio.stream);
     audioPlayUrl(url);
     configMarkDirty();
     requestRedraw();
@@ -167,14 +168,14 @@ void startRadio(void) {
         if (m->currentStation >= 0) playStation(m->currentStation);
         return;
     }
-    char uuid[40], name[64];
+    char uuid[40], name[128];
     snprintf(uuid, sizeof uuid, "%s", m->rm.playUuid);
     snprintf(name, sizeof name, "%s", m->rm.playName);
     if (uuid[0]) {
         const int rec = sdbFindUuidStr(uuid);
         RdbStation st;
-        if (rec >= 0 && sdbStationAt((uint32_t) rec, &st)) rmOnPlayStart(st.uuid, st.name, st.lang, st.cc, st.codec);
-        else rmOnPlayStart(uuid, name, "", "", "");
+        if (rec >= 0 && sdbStationAt((uint32_t) rec, &st)) rmOnPlayStart(st.uuid, st.name, st.lang, st.cc, st.codec, st.hls);
+        else rmOnPlayStart(uuid, name, "", "", "", strcasestr(m->audio.stream, ".m3u8") != NULL);
     }
     tuneUrl(m->audio.stream);
 }
@@ -202,7 +203,7 @@ static void stepStation(int dir) {
         RdbStation s;
         if (sdbStationAt(rec, &s) && sdbLoadUrl(&s)) {
             m->currentStation = -1;
-            rmOnPlayStart(s.uuid, s.name, s.lang, s.cc, s.codec);
+            rmOnPlayStart(s.uuid, s.name, s.lang, s.cc, s.codec, s.hls);
             tuneUrl(s.url);
         }
         return;
@@ -298,18 +299,60 @@ static Color tileColour(const char *key) {
     return kTilePal[h % 14];
 }
 
-static void initialsOf(const char *name, char *out) {
-    int n = 0;
-    bool inWord = false;
-    for (const char *p = name; p && *p && n < 2; p++) {
-        const bool alnum = isalnum((uint8_t) *p) != 0, high = (uint8_t) *p >= 0x80;
-        if (alnum && !inWord) out[n++] = (char) toupper((uint8_t) *p);
-        inWord = alnum || high;
-    }
-    out[n] = 0;
+static bool isWordCp(int cp) {
+    if ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+    if (cp >= 0xC0 && cp <= 0x024F && cp != 0xD7 && cp != 0xF7) return true;   // Latin-1 / Ext
+    if (cp >= 0x0370 && cp <= 0x058F) return true;                              // Greek, Cyrillic, Armenian
+    if (cp >= 0x0590 && cp <= 0x06FF) return true;                              // Hebrew, Arabic
+    if (cp >= 0x0900 && cp <= 0x10FF) return true;                              // Indic, Thai, Tibetan, Georgian
+    if (cp >= 0x3040 && cp <= 0x30FF) return true;                              // Hiragana, Katakana
+    if (cp >= 0x3400 && cp <= 0x9FFF) return true;                              // CJK Unified
+    if (cp >= 0xAC00 && cp <= 0xD7AF) return true;                              // Hangul
+    if (cp >= 0xF900 && cp <= 0xFAFF) return true;                              // CJK Compatibility
+    if (cp >= 0xFF10 && cp <= 0xFF5A) return true;                              // Fullwidth alnum
+    return false;
 }
 
-typedef struct { char name[96], meta[160], key[kUrlMax], ini[4], cc[4]; bool have, haveUuid; } NpInfo;
+static int upperCp(int cp) {
+    if (cp >= 'a' && cp <= 'z') return cp - 32;
+    if ((cp >= 0xE0 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFE)) return cp - 32;
+    if (cp >= 0x0430 && cp <= 0x044F) return cp - 0x20;   // Cyrillic а..я -> А..Я
+    if (cp == 0x0451) return 0x0401;                      // ё -> Ё
+    if (cp >= 0x0454 && cp <= 0x0457) return cp - 0x50;   // є..ї -> Є..Ї
+    if (cp >= 0x03B1 && cp <= 0x03CB) return cp - 0x20;   // Greek α..ϋ -> Α..Ϋ
+    return cp;
+}
+
+static void initialsOf(const char *name, char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = 0;
+    if (!name) return;
+    int cps[2], count = 0;
+    bool inWord = false;
+    for (const char *p = name; *p && count < 2; ) {
+        int sz = 0;
+        const int cp = GetCodepointNext(p, &sz);
+        if (sz <= 0) break;
+        p += sz;
+        const bool word = isWordCp(cp);
+        if (word && !inWord) {
+            cps[count++] = upperCp(cp);
+            if (count == 1 && cp >= 0x0590) break;   // 1 wide glyph (CJK / Hangul / Arabic / Hebrew / Thai / Indic)
+        }
+        inWord = word;
+    }
+    size_t pos = 0;
+    for (int i = 0; i < count; i++) {
+        int sz = 0;
+        const char *u = CodepointToUTF8(cps[i], &sz);
+        if (sz <= 0 || pos + (size_t) sz >= cap) break;
+        memcpy(out + pos, u, (size_t) sz);
+        pos += (size_t) sz;
+    }
+    out[pos] = 0;
+}
+
+typedef struct { char name[128], meta[160], key[kUrlMax], ini[16], cc[4]; bool have, haveUuid; } NpInfo;
 
 static void npInfo(NpInfo *ni) {
     Machine *m = &g_machine;
@@ -343,7 +386,7 @@ static void npInfo(NpInfo *ni) {
         if (slot >= 0) snprintf(ni->meta, sizeof ni->meta, "Slot %d|%s|%s %s", slot + 1, host, m->audio.codec, br);
         else snprintf(ni->meta, sizeof ni->meta, "%s|%s %s", host, m->audio.codec, br);
     }
-    initialsOf(ni->name, ni->ini);
+    initialsOf(ni->name, ni->ini, sizeof ni->ini);
 }
 
 // ================================================================================================
@@ -690,8 +733,8 @@ static void pagerBtns(int page, int pages) {
 static void listRow(int id, int y, bool cur, const char *key, const char *name, const char *meta) {
     const bool p = hotspot(id, 8, y, 784, 44);
     fillRound(8, y, 784, 44, 10, p ? P_LINE : (cur ? P_ROW_CUR : P_ROW));
-    char ini[4];
-    initialsOf(name, ini);
+    char ini[16];
+    initialsOf(name, ini, sizeof ini);
     drawTile(14, y + 4, 36, tileColour(key), ini, NULL, false);
     txtFit(F_B12, name, 60, y + 21, cur ? P_ACC : P_FG, 720);
     txtDots(F_S9, meta, 60, y + 39, P_DIM, 720);
@@ -911,25 +954,34 @@ static void renderSettings(void) {
     txt(F_B12, m->rm.trendState == 1 ? "FETCHING..." : "REFRESH TRENDING", 662, 236, C_TEXT, A_CENTER);
 
     card(8, 264, 784, 208);
-    int y = 290;
+    int y = 286;
     snprintf(b, sizeof b, "Data: %s", m->dataDir);
-    txtFit(F_S9, b, 20, y, C_TEXT, 760); y += 24;
+    txtFit(F_S9, b, 20, y, C_TEXT, 760); y += 22;
     snprintf(b, sizeof b, "radiomap: %u stars, %u geo, world %s, neigh %s     radiodb: %u stations%s%s", (unsigned) m->rm.starN,
              (unsigned) m->rm.geoN, m->rm.worldLoaded ? "ok" : "missing", m->rm.neighLoaded ? "ok" : "missing",
              (unsigned) sdbCount(), m->rm.searchOk ? "" : "  ", m->rm.searchOk ? "" : m->rm.searchErr);
-    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 24;
+    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 22;
     snprintf(b, sizeof b, "Dataset hash: map %08x  search %08x  neigh %08x  ->  %s", (unsigned) m->rm.setHash,
              (unsigned) m->rm.searchSetHash, (unsigned) m->rm.neighSetHash, m->rm.setStale ? "OUT OF DATE (rebuild both from one build)" : "matching");
-    txtFit(F_S9, b, 20, y, m->rm.setStale ? C_BAD : C_GOOD, 760); y += 24;
+    txtFit(F_S9, b, 20, y, m->rm.setStale ? C_BAD : C_GOOD, 760); y += 22;
     snprintf(b, sizeof b, "Trending: %s   flagged: %d   history: %d stations", m->rm.trendingOk ? "ok" : (m->rm.trendState == 1 ? "loading" : m->rm.trendErr),
              m->rm.flaggedN, rmHistoryCount());
-    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 24;
+    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 22;
+    if (!m->sentry.configured)
+        snprintf(b, sizeof b, "Sentry: unconfigured (no DSN)");
+    else if (!m->sentry.enabled)
+        snprintf(b, sizeof b, "Sentry: off   (console: sentry on)");
+    else
+        snprintf(b, sizeof b, "Sentry: on%s   sent %u   failed %u   queued %u%s%s",
+                 m->sentry.testMode ? " [test=1]" : "", (unsigned) m->sentry.sent, (unsigned) m->sentry.failed,
+                 (unsigned) m->sentry.queued, m->sentry.lastErr[0] ? "  err: " : "", m->sentry.lastErr);
+    txtFit(F_S9, b, 20, y, m->sentry.failed ? C_BAD : C_DIM, 760); y += 22;
     snprintf(b, sizeof b, "Audio: mpv decode -> %s", audioOutputName());
-    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 24;
+    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 22;
     snprintf(b, sizeof b, "Config: %s/config.ini", m->configDir);
-    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 24;
+    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 22;
     snprintf(b, sizeof b, "Font: %s", gfxFontInfo());
-    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 24;
+    txtFit(F_S9, b, 20, y, C_DIM, 760); y += 22;
     snprintf(b, sizeof b, "radioclock " GIT_REV "   %.0f fps   CPU %.1f%%", (double) m->stats.fps, m->stats.cpuPct);
     txtFit(F_S9, b, 20, y, C_DIM, 760);
 }
@@ -1006,8 +1058,8 @@ static void renderSearch(void) {
         const bool cur = m->rm.playUuid[0] && !strcasecmp(st.uuid, m->rm.playUuid);
         const bool rp = hotspot(B_SR_ROW0 + i, 8, y, 784, 50);
         fillRound(8, y, 784, 50, 10, rp ? P_LINE : (cur ? P_ROW_CUR : P_ROW));
-        char ini[4];
-        initialsOf(st.name, ini);
+        char ini[16];
+        initialsOf(st.name, ini, sizeof ini);
         drawTile(14, y + 5, 40, tileColour(st.uuid), ini, NULL, false);
         txtFit(F_B12, st.name, 64, y + 23, cur ? P_ACC : P_FG, 716);
         txtDots(F_S9, meta, 64, y + 43, P_DIM, 716);
@@ -1125,7 +1177,7 @@ static void searchPlay(int idx) {
     if (!sdbStationAt(m->ui.srRec[idx], &s) || !sdbLoadUrl(&s)) { uiWarn("No stream URL for that station", 3000); return; }
     m->currentStation = -1;
     m->play.source = PLAYSRC_RMAP;
-    rmOnPlayStart(s.uuid, s.name, s.lang, s.cc, s.codec);
+    rmOnPlayStart(s.uuid, s.name, s.lang, s.cc, s.codec, s.hls);
     tuneUrl(s.url);
 }
 

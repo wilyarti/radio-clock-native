@@ -10,7 +10,7 @@
 # If pkg-config has no raylib, the vendored copy is used automatically.
 
 cmake_minimum_required(VERSION 3.16)
-project(radioclock C)
+project(radio-clock-native C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -25,6 +25,8 @@ set(CMAKE_C_FLAGS_RELEASE "-O2 -g" CACHE STRING "Release C flags (match Makefile
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
+pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
 
 option(RAYLIB_LOCAL "Force the vendored raylib 5.5 even if pkg-config finds one (make RAYLIB=local)" OFF)
 set(DATA "" CACHE PATH "If set at install time, write data_dir into ~/.config/radioclock/config.ini (make install DATA=)")
@@ -94,7 +96,8 @@ set(APP_SOURCES
   src/rm.c
   src/config.c
   src/console.c
-  src/net.c)
+  src/net.c
+  src/sentry.c)
 set(FW_SOURCES
   src/fw/rm_data.c
   src/fw/rm_parse.c
@@ -116,14 +119,14 @@ target_compile_options(radioclock PRIVATE
   -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-format-truncation)
 target_include_directories(radioclock PRIVATE src src/fw)
 
-# Link order matches the Makefile: raylib, mpv, curl, then -lm -lpthread.
+# Link order matches the Makefile: raylib, mpv, curl, freetype2, fontconfig, then -lm -lpthread.
 # Vendored raylib also needs GL, X11, dl and rt (same as the Makefile's RL_LIBS).
 if(USE_VENDORED_RAYLIB)
   target_link_libraries(radioclock PRIVATE raylib_local GL X11 dl rt)
 else()
   target_link_libraries(radioclock PRIVATE PkgConfig::RAYLIB)
 endif()
-target_link_libraries(radioclock PRIVATE PkgConfig::MPV PkgConfig::CURL m pthread)
+target_link_libraries(radioclock PRIVATE PkgConfig::MPV PkgConfig::CURL PkgConfig::FREETYPE PkgConfig::FONTCONFIG m pthread)
 
 # The binary looks for ./data next to itself (and then in the cwd). Copy it to
 # the source root after an out-of-source build, the same way `make` does.
