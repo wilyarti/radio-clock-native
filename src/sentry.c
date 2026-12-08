@@ -9,9 +9,14 @@
 // with test="1" so real trending aggregates (`metric.name:listen_s !test:1`) are never polluted.
 //
 // Library handles, the send queue and the worker thread stay file-static (exempt from g_machine).
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  define NOGDI
+#  define NOUSER
+#endif
+#include <curl/curl.h>
 #include "rc.h"
 #include <ctype.h>
-#include <curl/curl.h>
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>

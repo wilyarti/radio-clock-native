@@ -1,8 +1,13 @@
 // Trending + flagged lists from the web app (https://wilyarti.github.io/Radio-browser/), fetched with libcurl on
 // a worker thread (never on the UI thread). The worker parses into staging buffers; netPoll() publishes the
 // result into g_machine on the main thread. Parsing reuses the firmware's rm_parse.c unchanged.
-#include "rc.h"
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  define NOGDI
+#  define NOUSER
+#endif
 #include <curl/curl.h>
+#include "rc.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
