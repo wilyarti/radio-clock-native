@@ -11,7 +11,6 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
-#include <unistd.h>
 
 #define QMAX 16
 static char sQueue[QMAX][600];   // line queue (scratch, exempt)

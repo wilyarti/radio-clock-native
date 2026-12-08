@@ -55,8 +55,11 @@ static bool fetch(const char *url, Buf *b, char *err, size_t errn) {
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "radioclock-linux/" GIT_REV);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "radioclock-native/" GIT_REV);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+#if defined(_WIN32) && defined(CURLSSLOPT_NATIVE_CA)
+    curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, (long) CURLSSLOPT_NATIVE_CA);
+#endif
     const CURLcode rc = curl_easy_perform(c);
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
@@ -74,7 +77,7 @@ static void *worker(void *arg) {
         while (!sWant) pthread_cond_wait(&sCv, &sMu);
         sWant = false;
         pthread_mutex_unlock(&sMu);
-        while (atomic_load(&sDone)) { struct timespec ts = {0, 50000000}; nanosleep(&ts, NULL); }   // previous not published
+        while (atomic_load(&sDone)) rcSleepMs(50);   // previous not published
         Buf b;
         sStageErr[0] = 0;
         sStageTrendRc = -1;

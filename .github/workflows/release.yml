@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-data:
+    name: Build station & map dataset
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone Radio-browser dataset source
+        run: git clone --depth 1 https://github.com/wilyarti/Radio-browser.git Radio-browser
+
+      - name: Install numpy
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-numpy
+
+      - name: Build radiomap & radiodb dataset
+        run: |
+          python3 tools/build_map_db.py --site Radio-browser -o data
+          ls -lh data/radiomap data/radiodb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radioclock-data
+          path: data/
+          retention-days: 1
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: build-data
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            os: linux
+            runner: ubuntu-24.04
+            ext: tar.gz
+          - target: linux-arm64
+            os: linux
+            runner: ubuntu-24.04-arm
+            ext: tar.gz
+          - target: macos-arm64
+            os: macos
+            runner: macos-15
+            ext: zip
+          - target: macos-amd64
+            os: macos
+            runner: macos-15-intel
+            ext: zip
+          - target: windows-amd64
+            os: windows
+            runner: windows-latest
+            msystem: UCRT64
+            mingw_pkg: mingw-w64-ucrt-x86_64
+            mingw_cc: gcc
+            ext: zip
+          - target: windows-arm64
+            os: windows
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            mingw_pkg: mingw-w64-clang-aarch64
+            mingw_cc: clang
+            ext: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: radioclock-data
+          path: data/
+
+      # ---------------- Linux ----------------
+      - name: Install Linux dependencies
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config curl \
+            libmpv-dev libcurl4-openssl-dev libfreetype-dev libfontconfig-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev
+
+      - name: Build Linux
+        if: matrix.os == 'linux'
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DRAYLIB_LOCAL=ON
+          cmake --build build -j"$(nproc)"
+          ./radioclock --help
+
+      - name: Package Linux
+        if: matrix.os == 'linux'
+        run: |
+          STAGE="dist/radioclock-${{ matrix.target }}"
+          mkdir -p "$STAGE"
+          cp radioclock "$STAGE/radioclock"
+          chmod +x "$STAGE/radioclock"
+          cp -r data desktop "$STAGE/"
+          cp README.md "$STAGE/"
+          [ -f LICENSE ] && cp LICENSE "$STAGE/" || true
+          mkdir -p release-assets
+          tar -C dist -czf "release-assets/radioclock-${{ matrix.target }}.tar.gz" "radioclock-${{ matrix.target }}"
+          ls -lh "release-assets/radioclock-${{ matrix.target }}.tar.gz"
+
+      # ---------------- macOS ----------------
+      - name: Install macOS dependencies
+        if: matrix.os == 'macos'
+        run: |
+          brew update
+          brew install raylib mpv freetype pkg-config dylibbundler
+
+      - name: Build macOS
+        if: matrix.os == 'macos'
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+          ./radioclock --help
+
+      - name: Package macOS (.app bundle)
+        if: matrix.os == 'macos'
+        run: |
+          APP="dist/RadioClock.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+          cp radioclock "$APP/Contents/MacOS/radioclock"
+          chmod +x "$APP/Contents/MacOS/radioclock"
+          cp -r data "$APP/Contents/Resources/data"
+
+          # Generate .icns from desktop/radioclock-256.png
+          ICONSET="build/radioclock.iconset"
+          mkdir -p "$ICONSET"
+          for s in 16 32 64 128 256; do
+            sips -z "$s" "$s" desktop/radioclock-256.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+          done
+          cp "$ICONSET/icon_32x32.png"   "$ICONSET/icon_16x16@2x.png"
+          cp "$ICONSET/icon_64x64.png"   "$ICONSET/icon_32x32@2x.png"
+          cp "$ICONSET/icon_256x256.png" "$ICONSET/icon_128x128@2x.png"
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/radioclock.icns"
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then VERSION="0.0.0"; fi
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>RadioClock</string>
+            <key>CFBundleDisplayName</key><string>RadioClock</string>
+            <key>CFBundleIdentifier</key><string>io.github.wilyarti.radioclock</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>radioclock</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleIconFile</key><string>radioclock</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          dylibbundler -od -b \
+            -x "$APP/Contents/MacOS/radioclock" \
+            -d "$APP/Contents/Frameworks" \
+            -p "@executable_path/../Frameworks/"
+
+          codesign --force --deep --sign - "$APP"
+          "$APP/Contents/MacOS/radioclock" --help
+
+          cp README.md dist/
+          [ -f LICENSE ] && cp LICENSE dist/ || true
+          mkdir -p release-assets
+          (cd dist && zip -ry "../release-assets/radioclock-${{ matrix.target }}.zip" RadioClock.app README.md $( [ -f LICENSE ] && echo LICENSE ))
+          ls -lh "release-assets/radioclock-${{ matrix.target }}.zip"
+
+      # ---------------- Windows ----------------
+      - name: Setup MSYS2
+        if: matrix.os == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: >-
+            ${{ matrix.mingw_pkg }}-${{ matrix.mingw_cc }}
+            ${{ matrix.mingw_pkg }}-cmake
+            ${{ matrix.mingw_pkg }}-ninja
+            ${{ matrix.mingw_pkg }}-pkgconf
+            ${{ matrix.mingw_pkg }}-raylib
+            ${{ matrix.mingw_pkg }}-mpv
+            ${{ matrix.mingw_pkg }}-curl
+            ${{ matrix.mingw_pkg }}-freetype
+            ${{ matrix.mingw_pkg }}-python
+
+      - name: Build & Package Windows
+        if: matrix.os == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ./radioclock.exe --help
+
+          STAGE="dist/radioclock-${{ matrix.target }}"
+          mkdir -p "$STAGE"
+          cp radioclock.exe "$STAGE/radioclock.exe"
+          python3 tools/bundle_win_dlls.py "$STAGE/radioclock.exe" "${MINGW_PREFIX}/bin" "$STAGE"
+          cp -r data "$STAGE/data"
+          cp README.md "$STAGE/"
+          [ -f LICENSE ] && cp LICENSE "$STAGE/" || true
+
+          # Verify the staged folder runs with NO MSYS2 DLLs on PATH
+          (cd "$STAGE" && env PATH="/c/Windows/System32:/c/Windows" ./radioclock.exe --help)
+
+          mkdir -p release-assets
+          python3 -c "
+          import os, zipfile
+          base = 'dist'
+          out = 'release-assets/radioclock-${{ matrix.target }}.zip'
+          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk('dist/radioclock-${{ matrix.target }}'):
+                  for fn in files:
+                      full = os.path.join(root, fn)
+                      zf.write(full, os.path.relpath(full, base))
+          "
+          ls -lh "release-assets/radioclock-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.target }}
+          path: release-assets/*
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

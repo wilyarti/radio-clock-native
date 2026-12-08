@@ -15,7 +15,6 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
-#include <unistd.h>
 
 // ---- button registry: per-frame scratch, rebuilt by every render (exempt from g_machine) ----
 typedef struct { int16_t x, y, w, h; int id; bool repeat; } UiBtn;
@@ -70,7 +69,7 @@ static bool warnActive(void) { return g_machine.ui.warnUntilMs && (int32_t) (g_m
 
 static void localNow(struct tm *tm) {
     const time_t t = time(NULL);
-    localtime_r(&t, tm);
+    rcLocalTime(t, tm);
 }
 
 static void hostOf(const char *url, char *out, size_t n) {
@@ -175,7 +174,7 @@ void startRadio(void) {
         const int rec = sdbFindUuidStr(uuid);
         RdbStation st;
         if (rec >= 0 && sdbStationAt((uint32_t) rec, &st)) rmOnPlayStart(st.uuid, st.name, st.lang, st.cc, st.codec, st.hls);
-        else rmOnPlayStart(uuid, name, "", "", "", strcasestr(m->audio.stream, ".m3u8") != NULL);
+        else rmOnPlayStart(uuid, name, "", "", "", rcStrcasestr(m->audio.stream, ".m3u8") != NULL);
     }
     tuneUrl(m->audio.stream);
 }
@@ -596,8 +595,8 @@ static void drawStatusBarMain(void) {
         fillRect(12 + i * 13, 40 - bh, 9, bh, i < bars ? rainbowColor((i + 1) * 63 / 5) : C_SEG_OFF);
     }
     char line[256], host[128] = "";
-    char hn[64] = "linux";
-    gethostname(hn, sizeof hn);
+    char hn[64] = "";
+    rcHostName(hn, sizeof hn);
     if (m->play.source == PLAYSRC_RMAP && m->play.count > 1)
         snprintf(line, sizeof line, "%s    Queue %d/%d", hn, m->play.index + 1, m->play.count);
     else if (m->currentStation >= 0) snprintf(line, sizeof line, "%s    Station #%d", hn, m->currentStation + 1);
@@ -633,7 +632,7 @@ static void drawClockCard(void) {
     digit7(436, y + 64, 44, 76, 11, tm.tm_sec / 10, sc);
     digit7(488, y + 64, 44, 76, 11, tm.tm_sec % 10, sc);
     char tz[16];
-    const long off = tm.tm_gmtoff / 3600;
+    const long off = rcUtcOffsetSec() / 3600;
     snprintf(tz, sizeof tz, "UTC%+ld", off);
     txt(F_S9, tz, 436, y + 14, C_DIM, A_LEFT);
     char date[40];

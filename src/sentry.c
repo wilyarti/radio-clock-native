@@ -4,16 +4,15 @@
 //   - ttfs_ms    (trace_metric v2 distribution, unit=millisecond): time from play start to first audible PCM / error
 //   - stream_success / stream_failure (event): per-tune stream health tagged with stream_session + stream_reason
 //
-// DSN comes from RADIOCLOCK_SENTRY_DSN or src/SECRETS.h (if present at build time). Set RADIOCLOCK_NO_SENTRY=1 to
-// disable at runtime. Test runs (--no-audio / --test / RADIOCLOCK_TEST=1) tag every payload with test="1" so real
-// trending aggregates (`metric.name:listen_s !test:1`) are never polluted.
+// DSN defaults to the project ingest DSN below (override with RADIOCLOCK_SENTRY_DSN or src/SECRETS.h). Set
+// RADIOCLOCK_NO_SENTRY=1 to disable at runtime. Test runs (--no-audio / --test / RADIOCLOCK_TEST=1) tag every payload
+// with test="1" so real trending aggregates (`metric.name:listen_s !test:1`) are never polluted.
 //
 // Library handles, the send queue and the worker thread stay file-static (exempt from g_machine).
 #include "rc.h"
 #include <ctype.h>
 #include <curl/curl.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -21,7 +20,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 #if defined(__has_include)
 #  if __has_include("SECRETS.h")
@@ -30,11 +28,19 @@
 #endif
 
 #ifndef SENTRY_DSN
-#  define SENTRY_DSN ""
+#  define SENTRY_DSN "https://ddef726f5d098db93394283ac4ef2464@o813514.ingest.us.sentry.io/4512528898785280"
 #endif
 
-#define SENTRY_SDK_NAME "radioclock.linux"
-#define SENTRY_ENV      "linux-native"
+#if defined(_WIN32)
+#  define SENTRY_SDK_NAME "radioclock.windows"
+#  define SENTRY_ENV      "windows-native"
+#elif defined(__APPLE__)
+#  define SENTRY_SDK_NAME "radioclock.macos"
+#  define SENTRY_ENV      "macos-native"
+#else
+#  define SENTRY_SDK_NAME "radioclock.linux"
+#  define SENTRY_ENV      "linux-native"
+#endif
 #define Q_CAP           64
 #define PAYLOAD_MAX     2560
 
@@ -62,34 +68,10 @@ static pthread_cond_t sDoneCv = PTHREAD_COND_INITIALIZER;
 static uint32_t sSent, sFailed;
 static char sLastErr[96];
 
-// ---- random IDs (/dev/urandom with xorshift fallback) ----
-static void randomBytes(uint8_t *dst, size_t n) {
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    size_t got = 0;
-    if (fd >= 0) {
-        while (got < n) {
-            ssize_t r = read(fd, dst + got, n - got);
-            if (r <= 0) break;
-            got += (size_t) r;
-        }
-        close(fd);
-    }
-    if (got < n) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        uint64_t x = (uint64_t) ts.tv_nsec ^ ((uint64_t) ts.tv_sec << 32) ^ ((uint64_t) getpid() * 2654435761ull);
-        if (!x) x = 0x9e3779b97f4a7c15ull;
-        for (size_t i = got; i < n; i++) {
-            x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
-            dst[i] = (uint8_t) ((x * 2685821657736338717ull) >> 56);
-        }
-    }
-}
-
 static void genHex32(char out[33]) {
     static const char kHex[] = "0123456789abcdef";
     uint8_t b[16];
-    randomBytes(b, sizeof b);
+    rcRandomBytes(b, sizeof b);
     for (int i = 0; i < 16; i++) {
         out[i * 2] = kHex[b[i] >> 4];
         out[i * 2 + 1] = kHex[b[i] & 0x0f];
@@ -100,7 +82,7 @@ static void genHex32(char out[33]) {
 static void genAlnum16(char out[17]) {
     static const char kB36[] = "0123456789abcdefghijklmnopqrstuvwxyz";
     uint8_t b[16];
-    randomBytes(b, sizeof b);
+    rcRandomBytes(b, sizeof b);
     for (int i = 0; i < 16; i++) out[i] = kB36[b[i] % 36];
     out[16] = 0;
 }
@@ -141,20 +123,19 @@ static bool parseDsn(const char *dsn) {
 }
 
 // ---- timestamps & safe JSON formatting ----
-static double unixTimeSec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (double) ts.tv_sec + (double) ts.tv_nsec * 1e-9;
-}
+static double unixTimeSec(void) { return rcUnixTimeSec(); }
 
 static void isoUtcNow(char out[32]) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    const double now = rcUnixTimeSec();
+    const time_t sec = (time_t) now;
+    int ms = (int) ((now - (double) sec) * 1000.0);
+    if (ms < 0) ms = 0;
+    if (ms > 999) ms = 999;
     struct tm tm;
-    gmtime_r(&ts.tv_sec, &tm);
+    rcUtcTime(sec, &tm);
     snprintf(out, 32, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
              tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-             tm.tm_hour, tm.tm_min, tm.tm_sec, (int) (ts.tv_nsec / 1000000L));
+             tm.tm_hour, tm.tm_min, tm.tm_sec, ms);
 }
 
 typedef struct {
@@ -274,6 +255,9 @@ static void sendItem(CURL *curl, struct curl_slist *hdrs, const SentryItem *it, 
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, stopping ? 3L : 15L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, SENTRY_SDK_NAME "/" GIT_REV);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+#if defined(_WIN32) && defined(CURLSSLOPT_NATIVE_CA)
+    curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, (long) CURLSSLOPT_NATIVE_CA);
+#endif
 
     const CURLcode rc = curl_easy_perform(curl);
     long code = 0;

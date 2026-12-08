@@ -13,12 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <unistd.h>
-#include <time.h>
-#include <sys/stat.h>
 
 #define SR 44100
 #define RING_FRAMES 65536                 // 1.49 s of stereo s16
@@ -28,7 +22,7 @@
 // ---- library handles, threads and PCM buffers (exempt from g_machine) ----
 static mpv_handle *sMpv;
 static char sFifo[256];
-static int sFd = -1;
+static RcPipe *sPipe;
 static pthread_t sReader, sNull;
 static atomic_bool sRun;
 static atomic_bool sQuitting;   // shutdown: the reader discards PCM so mpv's ao never blocks on a full FIFO
@@ -44,11 +38,6 @@ static atomic_uint sVisW;
 static int sRetries;
 static uint32_t sRetryAtMs;
 static char sLastLog[160];
-
-static void sleepMs(int ms) {
-    struct timespec ts = {ms / 1000, (long) (ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
-}
 
 // Consumer side (audio callback or null sink): copy frames out, zero-fill an underrun, feed the vis ring.
 static void consume(int16_t *out, unsigned frames) {
@@ -76,13 +65,12 @@ static void audioCallback(void *buffer, unsigned int frames) { consume((int16_t 
 static void *nullSinkThread(void *arg) {
     (void) arg;
     int16_t buf[1024 * 2];
-    struct timespec next;
-    clock_gettime(CLOCK_MONOTONIC, &next);
+    uint64_t nextNs = rcNowMonotonicNs();
+    const uint64_t stepNs = (uint64_t) (1024.0 * 1e9 / SR);
     while (atomic_load(&sRun)) {
         consume(buf, 1024);
-        next.tv_nsec += (long) (1024.0 * 1e9 / SR);
-        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        nextNs += stepNs;
+        rcSleepUntilNs(nextNs);
     }
     return NULL;
 }
@@ -94,24 +82,21 @@ static void *readerThread(void *arg) {
     unsigned gen = atomic_load(&sFlushGen);
     while (atomic_load(&sRun)) {
         const unsigned want = atomic_load(&sFlushGen);
-        if (want != gen) {                   // drain whatever the old stream left in the FIFO
+        if (want != gen) {                   // drain whatever the old stream left in the pipe
             gen = want;
-            while (read(sFd, buf, sizeof buf - 4) > 0) {}
+            rcPipeDrain(sPipe);
             carry = 0;
             atomic_store(&sDrainedGen, gen);
         }
         if (atomic_load(&sQuitting)) {
-            struct pollfd q = {sFd, POLLIN, 0};
-            if (poll(&q, 1, 20) > 0) while (read(sFd, buf, sizeof buf - 4) > 0) {}
+            if (rcPipeRead(sPipe, buf, sizeof buf - 4, 20) > 0) rcPipeDrain(sPipe);
             continue;
         }
         const uint64_t queued = atomic_load(&sW) - atomic_load(&sR);
-        if (queued >= TARGET_FRAMES || RING_FRAMES - queued < 4096) { sleepMs(5); continue; }   // back-pressure
-        struct pollfd p = {sFd, POLLIN, 0};
-        if (poll(&p, 1, 100) <= 0) continue;
-        ssize_t got = read(sFd, buf + carry, sizeof buf - 4 - (size_t) carry);
-        if (got <= 0) { if (got < 0 && errno != EAGAIN && errno != EINTR) sleepMs(20); continue; }
-        got += carry;
+        if (queued >= TARGET_FRAMES || RING_FRAMES - queued < 4096) { rcSleepMs(5); continue; }   // back-pressure
+        const int got0 = rcPipeRead(sPipe, buf + carry, sizeof buf - 4 - (size_t) carry, 100);
+        if (got0 <= 0) { if (got0 < 0) rcSleepMs(20); continue; }
+        const int got = got0 + carry;
         const unsigned frames = (unsigned) (got / 4);
         uint64_t w = atomic_load(&sW);
         const int16_t *s = (const int16_t *) buf;
@@ -121,7 +106,7 @@ static void *readerThread(void *arg) {
             sRing[2 * k + 1] = s[2 * i + 1];
         }
         atomic_store(&sW, w + frames);
-        carry = (int) (got - frames * 4);
+        carry = (int) (got - (int) (frames * 4));
         if (carry) memmove(buf, buf + frames * 4, (size_t) carry);
         if (frames) atomic_store(&sLastPcmMs, millis());
     }
@@ -133,17 +118,11 @@ static void setOpt(const char *k, const char *v) {
 }
 
 bool audioInit(bool noDevice) {
-    snprintf(sFifo, sizeof sFifo, "%s/radioclock-%d.pcm", getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "/tmp",
-             (int) getpid());
-    unlink(sFifo);
-    if (mkfifo(sFifo, 0600) != 0) { perror("[audio] mkfifo"); return false; }
-    // O_RDWR keeps a writer reference so mpv closing / reopening the FIFO between streams never gives us EOF
-    sFd = open(sFifo, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (sFd < 0) { perror("[audio] open fifo"); return false; }
-    fcntl(sFd, F_SETPIPE_SZ, 65536);
+    sPipe = rcPipeCreate(sFifo, sizeof sFifo);
+    if (!sPipe) { fprintf(stderr, "[audio] pcm pipe create failed\n"); return false; }
 
     sMpv = mpv_create();
-    if (!sMpv) { fprintf(stderr, "[audio] mpv_create failed\n"); return false; }
+    if (!sMpv) { fprintf(stderr, "[audio] mpv_create failed\n"); rcPipeDestroy(sPipe); sPipe = NULL; return false; }
     setOpt("config", "no");
     setOpt("terminal", "no");
     setOpt("load-scripts", "no");
@@ -160,10 +139,17 @@ bool audioInit(bool noDevice) {
     setOpt("audio-channels", "stereo");
     setOpt("cache", "yes");
     setOpt("network-timeout", "20");
-    setOpt("user-agent", "radioclock-linux/" GIT_REV);
+    setOpt("user-agent", "radioclock-native/" GIT_REV);
     // reconnect a dropped HTTP stream inside ffmpeg (uniform for every station; a network drop is not a failure)
     setOpt("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5");
-    if (mpv_initialize(sMpv) < 0) { fprintf(stderr, "[audio] mpv_initialize failed\n"); return false; }
+    if (mpv_initialize(sMpv) < 0) {
+        fprintf(stderr, "[audio] mpv_initialize failed\n");
+        mpv_terminate_destroy(sMpv);
+        sMpv = NULL;
+        rcPipeDestroy(sPipe);
+        sPipe = NULL;
+        return false;
+    }
     mpv_request_log_messages(sMpv, "warn");
     mpv_observe_property(sMpv, 1, "audio-codec-name", MPV_FORMAT_STRING);
     mpv_observe_property(sMpv, 2, "audio-bitrate", MPV_FORMAT_DOUBLE);
@@ -198,7 +184,7 @@ bool audioInit(bool noDevice) {
 
 void audioShutdown(void) {
     if (!sMpv) return;
-    atomic_store(&sQuitting, true);   // keep draining the FIFO until mpv is gone, then stop the threads
+    atomic_store(&sQuitting, true);   // keep draining the pipe until mpv is gone, then stop the threads
     mpv_terminate_destroy(sMpv);
     sMpv = NULL;
     atomic_store(&sRun, false);
@@ -208,8 +194,8 @@ void audioShutdown(void) {
         UnloadAudioStream(sStream);
         CloseAudioDevice();
     } else pthread_join(sNull, NULL);
-    if (sFd >= 0) close(sFd);
-    unlink(sFifo);
+    rcPipeDestroy(sPipe);
+    sPipe = NULL;
 }
 
 const char *audioOutputName(void) {
@@ -289,7 +275,7 @@ static uint32_t visibleHash(void) {
 
 static bool hasCi(const char *hay, const char *needle) {
     if (!hay || !needle || !needle[0]) return false;
-    return strcasestr(hay, needle) != NULL;
+    return rcStrcasestr(hay, needle) != NULL;
 }
 
 static const char *classifyError(const char *msg) {

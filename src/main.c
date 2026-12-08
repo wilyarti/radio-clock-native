@@ -11,33 +11,30 @@
 #include "rc.h"
 #include "rlgl.h"
 #include "icon_png.h"
-#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <time.h>
 
 Machine g_machine;
 
+#if defined(__linux__)
 // GLFW's init hint, if the GLFW inside / beside raylib exports it (weak: absent = not called)
 extern void glfwInitHint(int hint, int value) __attribute__((weak));
+#endif
 
 static RenderTexture2D sRt;          // library handle (exempt)
 static int sScale = 0;               // integer canvas scale: device px per logical px
 static int sOffX, sOffY;             // letterbox offset of the canvas in the framebuffer (device px)
 static float sMouseK = 1.f;          // framebuffer px per raylib screen unit (1 unless the platform scales)
 static char sShotPath[512];          // pending screenshot request (scratch)
-static struct timespec sT0;
+static uint64_t sT0Ns;
 static const int kPollMs = 15;
 
 uint32_t millis(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint32_t) ((t.tv_sec - sT0.tv_sec) * 1000 + (t.tv_nsec - sT0.tv_nsec) / 1000000);
+    return (uint32_t) ((rcNowMonotonicNs() - sT0Ns) / 1000000ull);
 }
 
 void requestScreenshot(const char *path) {
@@ -83,18 +80,6 @@ static void usage(const char *argv0) {
            argv0);
 }
 
-static double cpuSeconds(void) {
-    struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
-    return (double) ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 + (double) ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
-}
-
-static void sleepMs(int ms) {
-    if (ms <= 0) return;
-    struct timespec ts = {ms / 1000, (long) (ms % 1000) * 1000000L};
-    while (clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, &ts) == EINTR) {}
-}
-
 static void saveShot(void) {
     Image img = LoadImageFromTexture(sRt.texture);
     ImageFlipVertical(&img);
@@ -106,7 +91,7 @@ static void saveShot(void) {
 }
 
 int main(int argc, char **argv) {
-    clock_gettime(CLOCK_MONOTONIC, &sT0);
+    sT0Ns = rcNowMonotonicNs();
     setvbuf(stdout, NULL, _IOLBF, 0);
     Machine *m = &g_machine;
     configDefaults();
@@ -130,20 +115,17 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); usage(argv[0]); return 2; }
     }
     configLoad();
-    if (!m->dataDir[0]) {   // no --data and none remembered: the repo's build output next to the binary, then cwd
+    if (!m->dataDir[0]) {   // no --data and none remembered: data/ next to the binary (or .app Resources), then cwd
         char exe[400] = "";
-        const ssize_t L = readlink("/proc/self/exe", exe, sizeof exe - 1);
-        if (L > 0) { exe[L] = 0; char *sl = strrchr(exe, '/'); if (sl) *sl = 0; }
-        const char *cands[] = {"%s/data", "data", "%s/../tools/out", "tools/out", "../tools/out", "tools/sdcard"};
+        rcExeDir(exe, sizeof exe);
+        const char *cands[] = {"%s/data", "%s/../Resources/data", "data", "%s/../tools/out", "tools/out", "../tools/out", "tools/sdcard"};
         for (size_t i = 0; i < sizeof cands / sizeof cands[0] && !m->dataDir[0]; i++) {
             char d[512], probe[600];
             snprintf(d, sizeof d, cands[i], exe);
             snprintf(probe, sizeof probe, "%s/radiomap", d);
             struct stat st;
             if (stat(probe, &st) == 0 && S_ISDIR(st.st_mode)) {
-                char *r = realpath(d, NULL);
-                snprintf(m->dataDir, sizeof m->dataDir, "%s", r ? r : d);
-                free(r);
+                rcRealPath(d, m->dataDir, sizeof m->dataDir);
             }
         }
         if (!m->dataDir[0]) snprintf(m->dataDir, sizeof m->dataDir, "%s", "data");
@@ -153,12 +135,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[data] warning: data path is long (%zu chars); keep it under 120 for star.bin / world.bin\n", strlen(m->dataDir));
 
     SetTraceLogLevel(LOG_WARNING);
+#if defined(__linux__)
     // Window identity for the desktop: GLFW uses the title passed at creation as the X11 WM_CLASS
     // (res_class) and RESOURCE_NAME as res_name, so create it as "radioclock" (matches StartupWMClass in
     // radioclock.desktop) and set the visible title afterwards. Wayland's app_id can't be set through raylib
     // (it resets window hints), so prefer GLFW's X11 backend (XWayland on GNOME) when this GLFW has a choice.
     setenv("RESOURCE_NAME", "radioclock", 1);
     if (glfwInitHint) glfwInitHint(0x00050003 /* GLFW_PLATFORM */, 0x00060004 /* GLFW_PLATFORM_X11 */);
+#endif
     SetConfigFlags(0);   // fixed size: no FLAG_WINDOW_RESIZABLE
     InitWindow(W, H, "radioclock");
     SetWindowTitle("Radio Clock");
@@ -198,7 +182,7 @@ int main(int argc, char **argv) {
 
     bool polled = false, fullApplied = false;
     uint32_t lastFrame = 0, nextAlarmCheck = 0, statWin = millis();
-    double cpuWin = cpuSeconds();
+    double cpuWin = rcCpuSeconds();
     int framesWin = 0;
     m->ui.lastInteractionMs = millis();
     requestRedraw();
@@ -253,7 +237,7 @@ int main(int argc, char **argv) {
             framesWin++;
         }
         if (now - statWin >= 2000) {
-            const double c = cpuSeconds();
+            const double c = rcCpuSeconds();
             m->stats.cpuPct = 100.0 * (c - cpuWin) / ((now - statWin) / 1000.0);
             m->stats.fps = framesWin * 1000.f / (float) (now - statWin);
             cpuWin = c;
@@ -267,7 +251,7 @@ int main(int argc, char **argv) {
             if (left < wait) wait = left;
         }
         if (m->ui.redraw) wait = 0;
-        sleepMs(wait);
+        rcSleepMs(wait);
     }
     rmOnStop();
     if (m->dirty) configSave();

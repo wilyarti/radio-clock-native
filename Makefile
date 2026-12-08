@@ -20,9 +20,14 @@ TP      := third_party
 RLDIR   := $(TP)/raylib-$(RAYLIB_VER)/src
 FW      := src/fw
 
+UNAME_S := $(shell uname -s)
+
 CFLAGS  ?= -O2 -g
-override CFLAGS += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-format-truncation \
+override CFLAGS += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
            -Isrc -I$(FW)
+ifneq ($(UNAME_S),Darwin)
+override CFLAGS += -Wno-format-truncation
+endif
 
 HAVE_SYS_RAYLIB := $(shell $(PKG) --exists raylib 2>/dev/null && echo yes)
 ifeq ($(RAYLIB),local)
@@ -35,18 +40,29 @@ RL_LIBS   := $(shell $(PKG) --libs raylib)
 RL_DEP    :=
 else
 RL_CFLAGS := -I$(RLDIR)
+ifeq ($(UNAME_S),Darwin)
+RL_LIBS   := $(RLDIR)/libraylib.a -framework CoreVideo -framework IOKit -framework Cocoa -framework GLUT -framework OpenGL
+else
 RL_LIBS   := $(RLDIR)/libraylib.a -lGL -lX11 -ldl -lrt
+endif
 RL_DEP    := $(RLDIR)/libraylib.a
 endif
 
 MPV_CFLAGS  := $(shell $(PKG) --cflags mpv)
 MPV_LIBS    := $(shell $(PKG) --libs mpv)
+ifeq ($(UNAME_S),Darwin)
+CURL_CFLAGS :=
+CURL_LIBS   := -lcurl
+FT_CFLAGS   := $(shell $(PKG) --cflags freetype2)
+FT_LIBS     := $(shell $(PKG) --libs freetype2) -framework CoreText -framework CoreFoundation
+else
 CURL_CFLAGS := $(shell $(PKG) --cflags libcurl)
 CURL_LIBS   := $(shell $(PKG) --libs libcurl)
 FT_CFLAGS   := $(shell $(PKG) --cflags freetype2 fontconfig)
 FT_LIBS     := $(shell $(PKG) --libs freetype2 fontconfig)
+endif
 
-SRC := src/main.c src/gfx.c src/ui.c src/map.c src/vis.c src/audio.c src/sdb.c src/rm.c src/config.c \
+SRC := src/main.c src/plat.c src/gfx.c src/ui.c src/map.c src/vis.c src/audio.c src/sdb.c src/rm.c src/config.c \
        src/console.c src/net.c src/sentry.c
 FWSRC := $(FW)/rm_data.c $(FW)/rm_parse.c $(FW)/rm_history.c
 OBJ := $(patsubst src/%.c,obj/%.o,$(SRC)) $(patsubst $(FW)/%.c,obj/fw_%.o,$(FWSRC))
@@ -58,7 +74,7 @@ all: radioclock
 radioclock: $(RL_DEP) $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(RL_LIBS) $(MPV_LIBS) $(CURL_LIBS) $(FT_LIBS) -lm -lpthread
 
-obj/%.o: src/%.c src/rc.h src/icon_png.h $(RL_DEP) | obj
+obj/%.o: src/%.c src/rc.h src/plat.h src/icon_png.h $(RL_DEP) | obj
 	$(CC) $(CFLAGS) $(RL_CFLAGS) $(MPV_CFLAGS) $(CURL_CFLAGS) $(FT_CFLAGS) -DGIT_REV=\"$(GIT_REV)\" -c $< -o $@
 
 obj/fw_%.o: $(FW)/%.c | obj

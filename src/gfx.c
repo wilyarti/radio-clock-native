@@ -5,14 +5,13 @@
 #include "rlgl.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
-#include <fontconfig/fontconfig.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 
-// ---- fonts: FreeType2 + Fontconfig dynamic GPU glyph atlas (library handles: exempt from g_machine) ----
+// ---- fonts: FreeType2 + OS font discovery dynamic GPU glyph atlas (library handles: exempt from g_machine) ----
 #define kMaxFaces 64
 #define kMaxPages 16
 #define kGlyphPad 1
@@ -45,7 +44,6 @@ typedef struct {
 } UiFont;
 
 static FT_Library sFt;
-static FcConfig *sFc;
 static LoadedFace sFaces[kMaxFaces];
 static int sFaceN;
 static int sWeightFaces[2][kMaxFaces];   // face indices per weight (0=regular, 1=bold), primary first
@@ -66,71 +64,34 @@ static const struct { int bold; float cap; } kFontSpec[F_COUNT] = {
     {0, 7.f},    // F_TINY  the 6x8 GLCD font (country badge, style label)
 };
 
-static bool fileExists(const char *p) {
-    FILE *f = fopen(p, "rb");
-    if (!f) return false;
-    fclose(f);
-    return true;
-}
-
-static bool fcMatchFamily(const char *family, int bold, char *out, size_t n, long *idxOut) {
-    if (!sFc) return false;
-    FcPattern *pat = FcPatternCreate();
-    if (!pat) return false;
-    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *) family);
-    FcPatternAddInteger(pat, FC_WEIGHT, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
-    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
-    FcConfigSubstitute(sFc, pat, FcMatchPattern);
-    FcDefaultSubstitute(pat);
-    FcResult res;
-    FcPattern *m = FcFontMatch(sFc, pat, &res);
-    bool ok = false;
-    if (m) {
-        FcChar8 *file = NULL;
-        int idx = 0;
-        if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file && fileExists((const char *) file)) {
-            snprintf(out, n, "%s", (const char *) file);
-            if (FcPatternGetInteger(m, FC_INDEX, 0, &idx) != FcResultMatch) idx = 0;
-            if (idxOut) *idxOut = idx;
-            ok = true;
-        }
-        FcPatternDestroy(m);
+// When index < 0 (macOS CoreText / Windows TTC), inspect subfaces to pick matching bold weight and optional cp.
+static long pickSubface(const char *path, int bold, uint32_t cp) {
+    if (!sFt || !path || !path[0]) return 0;
+    FT_Face probe = NULL;
+    if (FT_New_Face(sFt, path, -1, &probe) != 0 || !probe) return 0;
+    const long n = probe->num_faces;
+    FT_Done_Face(probe);
+    if (n <= 1) return 0;
+    long best = 0;
+    int bestScore = -1;
+    const long limit = n > 16 ? 16 : n;
+    for (long i = 0; i < limit; i++) {
+        FT_Face f = NULL;
+        if (FT_New_Face(sFt, path, i, &f) != 0 || !f) continue;
+        FT_Select_Charmap(f, FT_ENCODING_UNICODE);
+        const bool isBold = (f->style_flags & FT_STYLE_FLAG_BOLD) != 0;
+        const bool isItal = (f->style_flags & FT_STYLE_FLAG_ITALIC) != 0;
+        const bool hasCp = (cp == 0) || (FT_Get_Char_Index(f, cp) != 0);
+        FT_Done_Face(f);
+        int score = (hasCp ? 10 : 0) + (isBold == (bold != 0) ? 4 : 0) + (!isItal ? 2 : 0);
+        if (score > bestScore) { bestScore = score; best = i; }
     }
-    FcPatternDestroy(pat);
-    return ok;
+    return best;
 }
 
-static void findFont(int bold, char *out, size_t n, long *idxOut) {
-    if (idxOut) *idxOut = 0;
-    const char *env = getenv(bold ? "RADIOCLOCK_FONT_BOLD" : "RADIOCLOCK_FONT");
-    if (env && fileExists(env)) { snprintf(out, n, "%s", env); return; }
-    static const char *const kReg[] = {
-        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",      // Debian / Ubuntu fonts-freefont-ttf
-        "/usr/share/fonts/gnu-free/FreeSans.otf",               // Fedora gnu-free-sans-fonts
-        "/usr/share/fonts/gnu-free/FreeSans.ttf",
-        "/usr/share/fonts/TTF/FreeSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf", NULL};
-    static const char *const kBold[] = {
-        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-        "/usr/share/fonts/gnu-free/FreeSansBold.otf",
-        "/usr/share/fonts/gnu-free/FreeSansBold.ttf",
-        "/usr/share/fonts/TTF/FreeSansBold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf", NULL};
-    const char *const *list = bold ? kBold : kReg;
-    for (int i = 0; list[i]; i++) if (fileExists(list[i])) { snprintf(out, n, "%s", list[i]); return; }
-    if (fcMatchFamily("FreeSans", bold, out, n, idxOut)) return;
-    if (fcMatchFamily("sans-serif", bold, out, n, idxOut)) return;
-    out[0] = 0;
-}
-
-static int openFace(const char *path, long index, int bold) {
+static int openFace(const char *path, long index, int bold, uint32_t hintCp) {
     if (!sFt || !path || !path[0]) return -1;
+    if (index < 0) index = pickSubface(path, bold, hintCp);
     int fi = -1;
     for (int i = 0; i < sFaceN; i++) {
         if (sFaces[i].index == index && strcmp(sFaces[i].path, path) == 0) { fi = i; break; }
@@ -152,41 +113,18 @@ static int openFace(const char *path, long index, int bold) {
 }
 
 static FT_Face queryFallbackFace(int bold, uint32_t cp, FT_UInt *gidOut) {
-    if (!sFc) return NULL;
-    static const char *const kFams[2] = {"FreeSans", "sans-serif"};
-    for (int pass = 0; pass < 3; pass++) {
-        FcPattern *pat = FcPatternCreate();
-        if (!pat) return NULL;
-        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *) kFams[pass == 0 ? 0 : 1]);
-        FcPatternAddInteger(pat, FC_WEIGHT, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
-        if (pass < 2) FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
-        FcCharSet *cs = FcCharSetCreate();
-        FcCharSetAddChar(cs, cp);
-        FcPatternAddCharSet(pat, FC_CHARSET, cs);
-        FcCharSetDestroy(cs);
-        FcConfigSubstitute(sFc, pat, FcMatchPattern);
-        FcDefaultSubstitute(pat);
-        FcResult res;
-        FcPattern *m = FcFontMatch(sFc, pat, &res);
-        FT_Face found = NULL;
-        if (m) {
-            FcChar8 *file = NULL;
-            int idx = 0;
-            if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file) {
-                if (FcPatternGetInteger(m, FC_INDEX, 0, &idx) != FcResultMatch) idx = 0;
-                const int fi = openFace((const char *) file, idx, bold);
-                if (fi >= 0) {
-                    const FT_UInt gid = FT_Get_Char_Index(sFaces[fi].face, cp);
-                    if (gid != 0) {
-                        *gidOut = gid;
-                        found = sFaces[fi].face;
-                    }
-                }
+    for (int pass = 0; pass < 32; pass++) {
+        char path[400];
+        long idx = 0;
+        if (!rcFontFindFallback(bold, cp, pass, path, sizeof path, &idx)) break;
+        const int fi = openFace(path, idx, bold, cp);
+        if (fi >= 0) {
+            const FT_UInt gid = FT_Get_Char_Index(sFaces[fi].face, cp);
+            if (gid != 0) {
+                *gidOut = gid;
+                return sFaces[fi].face;
             }
-            FcPatternDestroy(m);
         }
-        FcPatternDestroy(pat);
-        if (found) return found;
     }
     return NULL;
 }
@@ -426,23 +364,23 @@ void gfxUnloadFonts(void) {
     sFaceN = 0;
     sWeightFaceN[0] = sWeightFaceN[1] = 0;
     if (sFt) { FT_Done_FreeType(sFt); sFt = NULL; }
-    if (sFc) { FcConfigDestroy(sFc); sFc = NULL; }
+    rcFontShutdown();
 }
 
 void gfxLoadFonts(float scale) {
     gfxUnloadFonts();
     sGfxScale = scale;
     if (FT_Init_FreeType(&sFt) != 0) sFt = NULL;
-    sFc = FcInitLoadConfigAndFonts();
+    rcFontInit();
 
-    char reg[400], bold[400];
+    char reg[400] = "", bold[400] = "";
     long regIdx = 0, boldIdx = 0;
-    findFont(0, reg, sizeof reg, &regIdx);
-    findFont(1, bold, sizeof bold, &boldIdx);
-    const int fiReg = openFace(reg, regIdx, 0);
-    const int fiBold = openFace(bold, boldIdx, 1);
-    snprintf(sFontInfo, sizeof sFontInfo, "%s | %s (+fontconfig)",
-             reg[0] ? reg : "raylib default", bold[0] ? bold : "raylib default");
+    rcFontFindPrimary(0, reg, sizeof reg, &regIdx);
+    rcFontFindPrimary(1, bold, sizeof bold, &boldIdx);
+    const int fiReg = openFace(reg, regIdx, 0, 'H');
+    const int fiBold = openFace(bold, boldIdx, 1, 'H');
+    snprintf(sFontInfo, sizeof sFontInfo, "%s | %s (+%s)",
+             reg[0] ? reg : "raylib default", bold[0] ? bold : "raylib default", rcFontBackendName());
 
     // Probe cap height ('H') at 100 px for regular and bold so every font size matches the firmware's cap height.
     float capPer100[2] = {72.f, 72.f};

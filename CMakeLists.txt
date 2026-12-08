@@ -14,7 +14,11 @@ project(radio-clock-native C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_C_EXTENSIONS OFF)
+if(WIN32)
+  set(CMAKE_C_EXTENSIONS ON)
+else()
+  set(CMAKE_C_EXTENSIONS OFF)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -24,9 +28,15 @@ set(CMAKE_C_FLAGS_RELEASE "-O2 -g" CACHE STRING "Release C flags (match Makefile
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
-pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
-pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
+if(APPLE)
+  find_package(CURL REQUIRED)
+else()
+  pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+endif()
+if(UNIX AND NOT APPLE)
+  pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
+endif()
 
 option(RAYLIB_LOCAL "Force the vendored raylib 5.5 even if pkg-config finds one (make RAYLIB=local)" OFF)
 set(DATA "" CACHE PATH "If set at install time, write data_dir into ~/.config/radioclock/config.ini (make install DATA=)")
@@ -87,6 +97,7 @@ endif()
 
 set(APP_SOURCES
   src/main.c
+  src/plat.c
   src/gfx.c
   src/ui.c
   src/map.c
@@ -116,23 +127,41 @@ endif()
 
 target_compile_definitions(radioclock PRIVATE _GNU_SOURCE GIT_REV="${GIT_REV}")
 target_compile_options(radioclock PRIVATE
-  -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-format-truncation)
+  -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(radioclock PRIVATE -Wno-format-truncation)
+endif()
 target_include_directories(radioclock PRIVATE src src/fw)
 
-# Link order matches the Makefile: raylib, mpv, curl, freetype2, fontconfig, then -lm -lpthread.
-# Vendored raylib also needs GL, X11, dl and rt (same as the Makefile's RL_LIBS).
+# Link raylib, mpv, curl, freetype2, and OS-specific platform libraries.
 if(USE_VENDORED_RAYLIB)
-  target_link_libraries(radioclock PRIVATE raylib_local GL X11 dl rt)
+  target_link_libraries(radioclock PRIVATE raylib_local)
+  if(APPLE)
+    target_link_libraries(radioclock PRIVATE
+      "-framework CoreVideo" "-framework IOKit" "-framework Cocoa" "-framework OpenGL")
+  elseif(WIN32)
+    target_link_libraries(radioclock PRIVATE opengl32 gdi32 winmm)
+  else()
+    target_link_libraries(radioclock PRIVATE GL X11 dl rt)
+  endif()
 else()
   target_link_libraries(radioclock PRIVATE PkgConfig::RAYLIB)
 endif()
-target_link_libraries(radioclock PRIVATE PkgConfig::MPV PkgConfig::CURL PkgConfig::FREETYPE PkgConfig::FONTCONFIG m pthread)
+
+target_link_libraries(radioclock PRIVATE PkgConfig::MPV PkgConfig::FREETYPE)
+if(APPLE)
+  target_link_libraries(radioclock PRIVATE CURL::libcurl "-framework CoreText" "-framework CoreFoundation" m pthread)
+elseif(WIN32)
+  target_link_libraries(radioclock PRIVATE PkgConfig::CURL bcrypt m pthread)
+else()
+  target_link_libraries(radioclock PRIVATE PkgConfig::CURL PkgConfig::FONTCONFIG m pthread)
+endif()
 
 # The binary looks for ./data next to itself (and then in the cwd). Copy it to
 # the source root after an out-of-source build, the same way `make` does.
 if(NOT CMAKE_CURRENT_BINARY_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_custom_command(TARGET radioclock POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:radioclock> ${CMAKE_CURRENT_SOURCE_DIR}/radioclock
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:radioclock> "${CMAKE_CURRENT_SOURCE_DIR}/$<TARGET_FILE_NAME:radioclock>"
     COMMENT "Copy radioclock to the source root so ./data is found")
 endif()
 

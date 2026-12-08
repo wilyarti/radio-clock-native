@@ -228,7 +228,7 @@ static void outlined(int f, const char *s, int x, int base, Color c) {
 static void timeCorner(void) {
     const time_t t = time(NULL);
     struct tm tm;
-    localtime_r(&t, &tm);
+    rcLocalTime(t, &tm);
     char hh[4], mm[4], date[32];
     snprintf(hh, sizeof hh, "%02d", tm.tm_hour);
     snprintf(mm, sizeof mm, "%02d", tm.tm_min);

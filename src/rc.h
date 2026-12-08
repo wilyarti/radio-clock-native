@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "raylib.h"
+#include "plat.h"
 #include "rm_fmt.h"
 #include "rm_parse.h"
 

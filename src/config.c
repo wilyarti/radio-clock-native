@@ -5,7 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#include <sys/stat.h>
 
 static const char *const kDefaults[8] = {
     // the firmware's factory slots 1-8 (src/storage_functions.cpp loadParamatersOnBoot)
@@ -20,15 +19,6 @@ static const char *const kDefaults[8] = {
 };
 
 void configPath(char *out, size_t n, const char *file) { snprintf(out, n, "%s/%s", g_machine.configDir, file); }
-
-static void mkdirs(const char *path) {
-    char tmp[512];
-    snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
-    }
-    mkdir(tmp, 0755);
-}
 
 void configDefaults(void) {
     Machine *m = &g_machine;
@@ -61,9 +51,7 @@ void configDefaults(void) {
     m->vis.ref = -30.f;
     m->vis.ringPalTo = 1;
     m->vis.specFloor = -100.f;
-    const char *home = getenv("XDG_CONFIG_HOME");
-    if (home && home[0]) snprintf(m->configDir, sizeof m->configDir, "%s/radioclock", home);
-    else snprintf(m->configDir, sizeof m->configDir, "%s/.config/radioclock", getenv("HOME") ? getenv("HOME") : ".");
+    rcDefaultConfigDir(m->configDir, sizeof m->configDir);
 }
 
 void configLoad(void) {
@@ -114,7 +102,7 @@ void configLoad(void) {
 
 void configSave(void) {
     Machine *m = &g_machine;
-    mkdirs(m->configDir);
+    rcMkdirs(m->configDir);
     char path[600], tmp[620];
     configPath(path, sizeof path, "config.ini");
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -136,7 +124,7 @@ void configSave(void) {
         if (m->stationName[i][0]) fprintf(f, "stname_%d=%s\n", i, m->stationName[i]);
     }
     fclose(f);
-    rename(tmp, path);
+    rcReplaceFile(tmp, path);
     m->dirty = false;
 }
 
