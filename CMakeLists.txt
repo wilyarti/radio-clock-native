@@ -26,15 +26,22 @@ endif()
 # Makefile default is CFLAGS ?= -O2 -g (no -DNDEBUG).
 set(CMAKE_C_FLAGS_RELEASE "-O2 -g" CACHE STRING "Release C flags (match Makefile)" FORCE)
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
-pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
-if(APPLE)
+if(WIN32)
+  find_path(MPV_INCLUDE_DIR mpv/client.h REQUIRED)
+  find_library(MPV_LIBRARY NAMES mpv REQUIRED)
+  find_package(Freetype REQUIRED)
+  find_package(CURL REQUIRED)
+elseif(APPLE)
+  find_package(PkgConfig REQUIRED)
+  find_path(MPV_INCLUDE_DIR mpv/client.h REQUIRED)
+  find_library(MPV_LIBRARY NAMES mpv REQUIRED)
+  pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
   find_package(CURL REQUIRED)
 else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
+  pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
   pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
-endif()
-if(UNIX AND NOT APPLE)
   pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
 endif()
 
@@ -50,7 +57,15 @@ set(RL_URL "https://github.com/raysan5/raylib/archive/refs/tags/${RAYLIB_VER}.ta
 
 set(USE_VENDORED_RAYLIB OFF)
 if(NOT RAYLIB_LOCAL)
-  pkg_check_modules(RAYLIB IMPORTED_TARGET raylib)
+  if(WIN32)
+    find_path(RAYLIB_INCLUDE_DIR raylib.h)
+    find_library(RAYLIB_LIBRARY NAMES raylib)
+    if(RAYLIB_INCLUDE_DIR AND RAYLIB_LIBRARY)
+      set(RAYLIB_FOUND TRUE)
+    endif()
+  else()
+    pkg_check_modules(RAYLIB IMPORTED_TARGET raylib)
+  endif()
 endif()
 if(RAYLIB_LOCAL OR NOT RAYLIB_FOUND)
   set(USE_VENDORED_RAYLIB ON)
@@ -116,13 +131,15 @@ set(FW_SOURCES
 
 add_executable(radioclock ${APP_SOURCES} ${FW_SOURCES})
 
-execute_process(
-  COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short HEAD
-  OUTPUT_VARIABLE GIT_REV
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  ERROR_QUIET)
-if(NOT GIT_REV)
-  set(GIT_REV unknown)
+if(NOT DEFINED GIT_REV OR NOT GIT_REV)
+  execute_process(
+    COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short HEAD
+    OUTPUT_VARIABLE GIT_REV
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT GIT_REV)
+    set(GIT_REV unknown)
+  endif()
 endif()
 
 target_compile_definitions(radioclock PRIVATE _GNU_SOURCE GIT_REV="${GIT_REV}")
@@ -144,17 +161,21 @@ if(USE_VENDORED_RAYLIB)
   else()
     target_link_libraries(radioclock PRIVATE GL X11 dl rt)
   endif()
+elseif(WIN32)
+  target_include_directories(radioclock PRIVATE "${RAYLIB_INCLUDE_DIR}")
+  target_link_libraries(radioclock PRIVATE "${RAYLIB_LIBRARY}" opengl32 gdi32 winmm)
 else()
   target_link_libraries(radioclock PRIVATE PkgConfig::RAYLIB)
 endif()
 
-target_link_libraries(radioclock PRIVATE PkgConfig::MPV PkgConfig::FREETYPE)
-if(APPLE)
-  target_link_libraries(radioclock PRIVATE CURL::libcurl "-framework CoreText" "-framework CoreFoundation" m pthread)
-elseif(WIN32)
-  target_link_libraries(radioclock PRIVATE PkgConfig::CURL bcrypt m pthread)
+if(WIN32)
+  target_include_directories(radioclock PRIVATE "${MPV_INCLUDE_DIR}")
+  target_link_libraries(radioclock PRIVATE "${MPV_LIBRARY}" Freetype::Freetype CURL::libcurl bcrypt m pthread)
+elseif(APPLE)
+  target_include_directories(radioclock PRIVATE "${MPV_INCLUDE_DIR}")
+  target_link_libraries(radioclock PRIVATE "${MPV_LIBRARY}" PkgConfig::FREETYPE CURL::libcurl "-framework CoreText" "-framework CoreFoundation" m pthread)
 else()
-  target_link_libraries(radioclock PRIVATE PkgConfig::CURL PkgConfig::FONTCONFIG m pthread)
+  target_link_libraries(radioclock PRIVATE PkgConfig::MPV PkgConfig::FREETYPE PkgConfig::CURL PkgConfig::FONTCONFIG m pthread)
 endif()
 
 # The binary looks for ./data next to itself (and then in the cwd). Copy it to

@@ -123,7 +123,9 @@ jobs:
         run: |
           BREW_PREFIX="$(brew --prefix)"
           export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
+            -DGIT_REV="${GITHUB_SHA:0:7}"
           cmake --build build -j"$(sysctl -n hw.ncpu)"
           ./radioclock --help
 
@@ -204,7 +206,10 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          PREFIX_WIN="$(cygpath -m "${MINGW_PREFIX}")"
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${PREFIX_WIN}" \
+            -DGIT_REV="${GITHUB_SHA:0:7}"
           cmake --build build -j"$(nproc)"
           ./radioclock.exe --help
 
